@@ -1,0 +1,44 @@
+{
+  "version": "1.0.0",
+  "test_suites": [
+    {
+      "id": "1",
+      "name": "basic_functionality_test",
+      "description": "基础功能测试 - 验证基本 ingest 和 query 功能"
+    },
+    {
+      "id": "2",
+      "name": "prompt_optimization_test",
+      "description": "Prompt 优化效果测试 - 验证 Token 节省（预期节省 97.9%）",
+      "expected_improvement": "Token 节省从 ~1,271 → ~27 tokens"
+    },
+    {
+      "id": "3",
+      "name": "cache_effectiveness_test",
+      "description": "缓存效果测试 - 验证双层缓存命中率（目标 70%）",
+      "expected_cache_hit_rate": "70%"
+    },
+    {
+      "id": "4",
+      "name": "algorithm_complexity_test",
+      "description": "算法复杂度测试 - 验证复杂度优化（O(n²) → O(n log n)）",
+      "expected_performance": "O(n log n) time complexity"
+    },
+    {
+      "id": "5",
+      "name": "duplicate_detection_test",
+      "description": "重复检测测试 - 验证 O(n) → O(1) 优化",
+      "expected_performance": "O(1) time complexity for duplicate detection"
+    },
+    {
+      "id": "6",
+      "name": "performance_monitoring_test",
+      "description": "性能监测测试 - 验证实时指标追踪"
+    }
+  ],
+  "reference_benchmarks": {
+    "api_latency_target": "<100ms",
+    "query_latency_target": "<50ms",
+    "cache_hit_rate_target": "70%"
+  }
+}

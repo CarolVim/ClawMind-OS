@@ -1,0 +1,399 @@
+"""
+ClawMind v2 - Ingest Service
+Handles content ingestion, entity extraction, and graph persistence.
+"""
+import logging
+from typing import Dict, Any, List, Optional
+from datetime import datetime
+from uuid import uuid4
+
+from app.services.neo4j_service import Neo4jService
+from app.services.llm_extractor_optimized import OptimizedLLMEntityExtractor
+from app.models.schemas import IngestRequest, IngestResponse, ProcessingStatus
+from app.core.exceptions import ValidationException, EntityExtractionException
+
+logger = logging.getLogger(__name__)
+
+
+class IngestService:
+    """
+    Service for ingesting content into ClawMind knowledge graph.
+    
+    Flow:
+    1. Receive content via /ingest API
+    2. Validate and preprocess
+    3. Extract entities and relations (LLM or rule-based)
+    4. Persist to Neo4j
+    5. Return result
+    """
+    
+    def __init__(self, neo4j_service: Neo4jService, use_llm: bool = False):
+        self.neo4j = neo4j_service
+        self.use_llm = use_llm
+        self._initialized = False
+        self.llm_extractor = None
+        self.optimized_llm_extractor = None
+        
+    async def initialize(self):
+        """Initialize the ingest service"""
+        if self._initialized:
+            return
+            
+        # Ensure Neo4j is initialized
+        await self.neo4j.initialize()
+        
+        # Initialize LLM extractor if enabled (optimized version)
+        if self.use_llm:
+            try:
+                self.optimized_llm_extractor = OptimizedLLMEntityExtractor()
+                self.optimized_llm_extractor.initialize()
+                logger.info("Optimized LLM Entity Extractor enabled")
+            except Exception as e:
+                logger.warning(f"Failed to initialize LLM extractor: {e}. Falling back to rule-based extraction.")
+                self.use_llm = False
+        
+        self._initialized = True
+        logger.info(f"IngestService initialized (LLM: {'enabled' if self.use_llm else 'disabled'})")
+        
+    async def ingest(self, request: IngestRequest) -> IngestResponse:
+        """
+        Main ingest entry point.
+        
+        Args:
+            request: IngestRequest containing content and metadata
+            
+        Returns:
+            IngestResponse with status and ID
+        """
+        try:
+            # 1. Generate unique ID
+            ingest_id = f"ing_{uuid4().hex[:12]}"
+            
+            logger.info(f"Starting ingest {ingest_id} from source {request.source}")
+            
+            # 2. Validate content
+            if not request.content or not request.content.strip():
+                raise ValidationException("Content cannot be empty")
+                
+            # 3. Preprocess content
+            processed_content = self._preprocess_content(request)
+            
+            # 4. Extract entities and relations (optimized with context)
+            if self.use_llm:
+                entities = self._extract_entities_llm_optimized(processed_content, request)
+            else:
+                entities = self._extract_entities_simple(processed_content, request)
+            
+            # 5. Persist to Neo4j
+            await self._persist_to_graph(ingest_id, entities, request)
+            
+            logger.info(f"Successfully completed ingest {ingest_id}")
+            
+            return IngestResponse(
+                id=ingest_id,
+                status=ProcessingStatus.COMPLETED,
+                message=f"Successfully ingested content with {len(entities)} entities",
+                created_at=datetime.utcnow(),
+            )
+            
+        except ValidationException:
+            raise
+        except Exception as e:
+            logger.error(f"Ingest failed: {e}", exc_info=True)
+            raise EntityExtractionException(
+                message=f"Failed to process content: {str(e)}",
+                details={"original_error": str(e)}
+            )
+            
+    def _preprocess_content(self, request: IngestRequest) -> Dict[str, Any]:
+        """
+        Preprocess content based on content type.
+        
+        Returns:
+            Dictionary with processed content and metadata
+        """
+        content = request.content
+        
+        # Basic preprocessing
+        processed = {
+            "original": content,
+            "cleaned": content.strip(),
+            "word_count": len(content.split()),
+            "char_count": len(content),
+            "timestamp": request.timestamp or datetime.utcnow(),
+            "source": request.source,
+            "user_id": request.user_id,
+            "session_id": request.session_id,
+        }
+        
+        return processed
+        
+    def _extract_entities_simple(
+        self,
+        processed: Dict[str, Any],
+        request: IngestRequest
+    ) -> List[Dict[str, Any]]:
+        """
+        Simple rule-based entity extraction for MVP.
+        
+        In production, this would use LLM for NER.
+        """
+        entities = []
+        content = processed["cleaned"]
+        timestamp = processed["timestamp"]
+        
+        # 1. Create main Memory node
+        memory_id = f"mem_{uuid4().hex[:8]}"
+        entities.append({
+            "id": memory_id,
+            "type": "Memory",
+            "labels": ["Memory"],
+            "properties": {
+                "id": memory_id,
+                "content": content,
+                "word_count": processed["word_count"],
+                "char_count": processed["char_count"],
+                "source": processed["source"],
+                "user_id": processed["user_id"],
+                "session_id": processed["session_id"],
+                "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+            }
+        })
+        
+        # 2. Create User node if user_id provided
+        if processed.get("user_id"):
+            user_id = processed["user_id"]
+            entities.append({
+                "id": user_id,
+                "type": "User",
+                "labels": ["User"],
+                "properties": {
+                    "id": user_id,
+                    "name": user_id,  # Placeholder
+                }
+            })
+            # Relation: User -> CREATED -> Memory
+            entities.append({
+                "id": f"rel_{uuid4().hex[:8]}",
+                "type": "Relation",
+                "relation_type": "CREATED",
+                "source": user_id,
+                "target": memory_id,
+                "properties": {"created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp}
+            })
+        
+        # 3. Simple keyword-based entity extraction
+        # Look for technology keywords
+        tech_keywords = ["Neo4j", "Redis", "Python", "FastAPI", "OpenClaw", 
+                        "Docker", "Kubernetes", "GraphQL", "REST", "API"]
+        
+        for keyword in tech_keywords:
+            if keyword.lower() in content.lower():
+                entity_id = f"tech_{keyword.lower()}"
+                # Check if already exists
+                if not any(e.get("id") == entity_id for e in entities):
+                    entities.append({
+                        "id": entity_id,
+                        "type": "Technology",
+                        "labels": ["Technology", "Entity"],
+                        "properties": {
+                            "id": entity_id,
+                            "name": keyword,
+                            "category": "technology",
+                        }
+                    })
+                    # Relation: Memory -> MENTIONS -> Technology
+                    entities.append({
+                        "id": f"rel_{uuid4().hex[:8]}",
+                        "type": "Relation",
+                        "relation_type": "MENTIONS",
+                        "source": memory_id,
+                        "target": entity_id,
+                        "properties": {"confidence": 0.8}
+                    })
+        
+        return entities
+        
+    def _extract_entities_llm_optimized(
+        self,
+        processed: Dict[str, Any],
+        request: IngestRequest
+    ) -> List[Dict[str, Any]]:
+        """
+        Optimized LLM-based entity extraction with context.
+        
+        Uses cached system messages and existing entity context.
+        """
+        entities = []
+        content = processed["cleaned"]
+        timestamp = processed["timestamp"]
+        user_id = processed.get("user_id")
+        
+        # 1. Create main Memory node
+        memory_id = f"mem_{uuid4().hex[:8]}"
+        entities.append({
+            "id": memory_id,
+            "type": "Memory",
+            "labels": ["Memory"],
+            "properties": {
+                "id": memory_id,
+                "content": content,
+                "word_count": processed["word_count"],
+                "char_count": processed["char_count"],
+                "source": processed["source"],
+                "user_id": user_id,
+                "session_id": processed["session_id"],
+                "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+            }
+        })
+        
+        # 2. Create User node if user_id provided
+        if user_id:
+            entities.append({
+                "id": user_id,
+                "type": "User",
+                "labels": ["User"],
+                "properties": {
+                    "id": user_id,
+                    "name": user_id
+                }
+            })
+            # Relation: User -> CREATED -> Memory
+            entities.append({
+                "id": f"rel_{uuid4().hex[:8]}",
+                "type": "Relation",
+                "relation_type": "CREATED",
+                "source": user_id,
+                "target": memory_id,
+                "properties": {"created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp}
+            })
+        
+        # 3. Optimized LLM extraction with context
+        if self.optimized_llm_extractor:
+            try:
+                # Get existing entities for context (avoid duplicates)
+                existing_entities = self.optimized_llm_extractor.get_entity_context(user_id or "global")
+                
+                # Call optimized extractor
+                llm_result = self.optimized_llm_extractor.extract(
+                    text=content,
+                    user_id=user_id,
+                    existing_entities=existing_entities,
+                    max_entities=15
+                )
+                
+                # Update cache with newly extracted entities
+                if llm_result.get('entities'):
+                    self.optimized_llm_extractor.update_entity_cache(
+                        user_id or "global",
+                        llm_result['entities']
+                    )
+                
+                # Create nodes for extracted entities
+                entity_name_to_id = {}
+                for entity_data in llm_result.get('entities', []):
+                    entity_type = entity_data.get('type', 'Entity').capitalize()
+                    entity_name = entity_data['name']
+                    entity_id = f"{entity_type.lower()}_{entity_name.lower().replace(' ', '_')}"
+                    
+                    entity_name_to_id[entity_name] = entity_id
+                    
+                    entities.append({
+                        "id": entity_id,
+                        "type": entity_type,
+                        "labels": [entity_type, "Entity"],
+                        "properties": {
+                            "id": entity_id,
+                            "name": entity_name,
+                            "description": entity_data.get('description', ''),
+                            "confidence": entity_data.get('confidence', 0.7),
+                            **entity_data.get('properties', {})
+                        }
+                    })
+                    
+                    # Relation: Memory -> MENTIONS -> Entity
+                    entities.append({
+                        "id": f"rel_{uuid4().hex[:8]}",
+                        "type": "Relation",
+                        "relation_type": "MENTIONS",
+                        "source": memory_id,
+                        "target": entity_id,
+                        "properties": {
+                            "confidence": entity_data.get('confidence', 0.7),
+                            "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+                        }
+                    })
+                
+                # Create relations from LLM extraction
+                for rel_data in llm_result.get('relations', []):
+                    source_name = rel_data['source']
+                    target_name = rel_data['target']
+                    
+                    if source_name in entity_name_to_id and target_name in entity_name_to_id:
+                        source_id = entity_name_to_id[source_name]
+                        target_id = entity_name_to_id[target_name]
+                        
+                        entities.append({
+                            "id": f"rel_{uuid4().hex[:8]}",
+                            "type": "Relation",
+                            "relation_type": rel_data.get('type', 'RELATED_TO'),
+                            "source": source_id,
+                            "target": target_id,
+                            "properties": {
+                                "description": rel_data.get('description', ''),
+                                "confidence": rel_data.get('confidence', 0.6),
+                                "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+                            }
+                        })
+                
+                logger.info(f"Optimized LLM extraction: {len(llm_result.get('entities', []))} entities, {len(llm_result.get('relations', []))} relations")
+                
+            except Exception as e:
+                logger.error(f"Optimized LLM extraction failed, falling back: {e}")
+                # Fallback to simple extraction
+                entities.extend(self._extract_entities_simple(processed, request)[len(entities):])
+        
+        return entities
+        
+    async def _persist_to_graph(
+        self,
+        ingest_id: str,
+        entities: List[Dict[str, Any]],
+        request: IngestRequest
+    ):
+        """
+        Persist extracted entities to Neo4j.
+        """
+        logger.info(f"Persisting {len(entities)} entities to graph")
+        
+        # Separate nodes and relations
+        nodes = [e for e in entities if e["type"] != "Relation"]
+        relations = [e for e in entities if e["type"] == "Relation"]
+        
+        # Create nodes
+        for node in nodes:
+            labels = ":".join(node["labels"])
+            properties = node["properties"]
+            
+            # Build query using string concatenation (not f-string for Cypher)
+            query = "MERGE (n:" + labels + " {id: $id}) ON CREATE SET n.created_at = datetime(), n += $properties ON MATCH SET n.updated_at = datetime(), n += $properties RETURN n"
+            
+            params = {"id": node["id"], "properties": properties}
+            
+            self.neo4j.run_write_query(query, params)
+        
+        # Create relations
+        for rel in relations:
+            rel_type = rel["relation_type"]
+            # Build query using string concatenation
+            query = "MATCH (source {id: $source_id}) MATCH (target {id: $target_id}) MERGE (source)-[r:" + rel_type + "]->(target) ON CREATE SET r.created_at = datetime(), r += $properties ON MATCH SET r.updated_at = datetime(), r += $properties RETURN r"
+            
+            params = {
+                "source_id": rel["source"],
+                "target_id": rel["target"],
+                "properties": rel.get("properties", {})
+            }
+            
+            self.neo4j.run_write_query(query, params)
+        
+        logger.info(f"Successfully persisted {len(nodes)} nodes and {len(relations)} relations")
