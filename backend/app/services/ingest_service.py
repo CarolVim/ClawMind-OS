@@ -258,6 +258,7 @@ class IngestService:
                 "user_id": processed["user_id"],
                 "session_id": processed["session_id"],
                 "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                "popularity": 0,
             }
         })
         
