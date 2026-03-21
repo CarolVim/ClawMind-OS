@@ -51,7 +51,9 @@ async def get_ingest_service(
     else:
         # OpenAI mode - check key starts with sk-
         use_llm = bool(os.getenv('OPENAI_API_KEY') and os.getenv('OPENAI_API_KEY').startswith('sk-'))
-    return IngestService(neo4j_service=neo4j_service, use_llm=use_llm)
+    service = IngestService(neo4j_service=neo4j_service, use_llm=use_llm)
+    await service.initialize()
+    return service
 
 
 # ============= Routes =============

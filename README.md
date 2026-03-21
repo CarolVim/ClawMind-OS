@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # 🧠 ClawMind v2
 
 > **Local-first AI Knowledge Graph Engine for AI Agents**  
@@ -6,11 +7,19 @@
 [![Docker Compose](https://img.shields.io/badge/Docker-Ready-blue.svg)](https://www.docker.com/)
 [![Ollama](https://img.shields.io/badge/Ollama-Supported-green.svg)](https://ollama.com/)
 [![Neo4j](https://img.shields.io/badge/Neo4j-GraphDB-blue.svg)](https://neo4j.com/)
+=======
+# ClawMind v2 🧠
+
+> **Your Second Brain — Turn Every Conversation into Accumulable Knowledge**
+
+ClawMind is a **pluggable, real-time knowledge graph service** designed for AI agents. It transforms raw conversations into structured knowledge that can be queried, reasoned about, and retrieved.
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 
 ---
 
 ## ✨ Features
 
+<<<<<<< HEAD
 - 🎯 **Automatic Entity & Relation Extraction** from natural text
 - ⚡ **Three-layer Performance Optimization**:
   - Prompt caching (save 91% tokens)
@@ -38,10 +47,48 @@
 ```bash
 ollama pull qwen3:4b
 ollama pull nomic-embed-text:latest
+=======
+- 🔌 **Pluggable Architecture** — HTTP API, works with any agent framework
+- 🚀 **Real-time Ingestion** — Event-driven, no cron jobs
+- 🧩 **Auto Entity Extraction** — LLM-powered NLP pipeline
+- 🕸️ **Knowledge Graph** — Neo4j for relationship modeling
+- 🔍 **Semantic Search** — Vector + graph hybrid queries
+- 📦 **Docker-First** — One command to start
+
+---
+
+## 🏗️ Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    OpenClaw / Any Agent                     │
+│  ┌───────────────┐    ┌───────────────┐    ┌──────────┐  │
+│  │  Conversation │───→│  ClawMind SDK │───→│  HTTP API │   │
+│  └───────────────┘    │  (Optional)   │    └──────────┘  │
+└───────────────────────┴───────────────┴─────────────────────┘
+                           │
+                           ▼
+              ┌──────────────────────────────┐
+              │      ClawMind Service        │
+              │  ┌────────────────────────┐   │
+              │  │   FastAPI Gateway    │   │
+              │  └──────────┬───────────┘   │
+              │             │               │
+              │  ┌──────────┼──────────┐    │
+              │  │ Ingest   │  Query   │    │
+              │  │ Service  │  Service │    │
+              │  └────┬─────┴────┬───┘    │
+              │       │          │         │
+              │  ┌────┴──────────┴────┐    │
+              │  │   Neo4j Graph DB     │    │
+              │  └────────────────────┘    │
+              └──────────────────────────────┘
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 ```
 
 ---
 
+<<<<<<< HEAD
 ## 🚀 Deployment
 
 ### 1️⃣ Clone the project
@@ -160,10 +207,66 @@ curl http://localhost:8000/health
 ### 3️⃣ Check Ingest Status - `GET /ingest/{ingest_id}/status`
 ```bash
 curl http://localhost:8000/ingest/<ingest_id>/status
+=======
+## 🚀 Quick Start
+
+### Prerequisites
+
+- Python 3.11+
+- Docker & Docker Compose
+- OpenAI API Key (for entity extraction)
+
+### 1. Clone & Setup
+
+```bash
+# Clone repository
+git clone https://github.com/yourusername/clawmind-v2.git
+cd clawmind-v2
+
+# Create environment file
+cp backend/.env.example backend/.env
+
+# Edit .env with your settings
+vim backend/.env
+```
+
+### 2. Start with Docker Compose
+
+```bash
+# Start all services (Neo4j + API)
+docker-compose -f docker/docker-compose.yml up -d
+
+# Check logs
+docker-compose -f docker/docker-compose.yml logs -f
+
+# Verify services
+curl http://localhost:8000/health
+```
+
+### 3. Test the API
+
+```bash
+# Ingest some content
+curl -X POST http://localhost:8000/v1/ingest \
+  -H "Content-Type: application/json" \
+  -d '{
+    "content": "I am using Neo4j to build a knowledge graph for my ClawMind project",
+    "source": "api",
+    "user_id": "chanchen"
+  }'
+
+# Query the knowledge graph
+curl "http://localhost:8000/v1/query?q=Neo4j"
+
+# Open Neo4j Browser
+open http://localhost:7474
+# User: neo4j, Password: clawmind123 (from .env)
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 ```
 
 ---
 
+<<<<<<< HEAD
 ## 📊 Data Schema
 
 ### Node Labels
@@ -263,10 +366,44 @@ Example performance output:
 [PERF] LLM extraction took 0.17ms
 [PERF] Neo4j persist took 63.09ms
 [PERF] Total ingest took 65.25ms
+=======
+## 🔧 Development
+
+### Local Development (without Docker)
+
+```bash
+cd backend
+
+# Create virtual environment
+python -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Start Neo4j (Docker)
+docker run -d \
+  --name neo4j \
+  -p 7474:7474 \
+  -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/clawmind123 \
+  neo4j:5.15.0-community
+
+# Run the API
+python start.py --reload
+```
+
+### Running Tests
+
+```bash
+cd backend
+pytest tests/ -v
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 ```
 
 ---
 
+<<<<<<< HEAD
 ## ❓ FAQ
 
 ### Q: `OLLAMA_ENABLED=true` but `use_llm` is still false?
@@ -315,11 +452,57 @@ docker-compose down
 
 ### 5️⃣ **Multi-agent Collaboration**
 > Multiple agents extract knowledge independently, share in common knowledge graph.
+=======
+## 📖 API Documentation
+
+Once the server is running, visit:
+
+- **Swagger UI**: http://localhost:8000/docs
+- **ReDoc**: http://localhost:8000/redoc
+- **OpenAPI JSON**: http://localhost:8000/openapi.json
+
+### Key Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/v1/ingest` | POST | Ingest content into knowledge graph |
+| `/v1/ingest/batch` | POST | Batch ingest multiple items |
+| `/v1/query` | GET | Search knowledge graph |
+| `/v1/query/semantic` | POST | Semantic vector search |
+| `/health` | GET | Health check |
+
+---
+
+## 🔌 OpenClaw Integration
+
+See [docs/openclaw-integration.md](docs/openclaw-integration.md) for detailed integration guide.
+
+Quick example:
+
+```python
+# In your OpenClaw Skill
+import httpx
+
+async def on_chat_complete(session, message):
+    # Push to ClawMind
+    async with httpx.AsyncClient() as client:
+        await client.post(
+            "http://localhost:8000/v1/ingest",
+            json={
+                "content": message.text,
+                "source": "openclaw",
+                "user_id": session.user_id,
+                "session_id": session.id
+            }
+        )
+```
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 
 ---
 
 ## 🗺️ Roadmap
 
+<<<<<<< HEAD
 | Stage | Tasks | Status |
 |-------|-------|--------|
 | Week 1-3 | Architecture & Performance Optimization | ✅ Done |
@@ -334,19 +517,58 @@ docker-compose down
 - When using **Ollama local mode**, **100% data stays on your machine**
 - No outbound calls to third-party services
 - Perfect for private/secret notes
+=======
+### v2.0 (Current - MVP)
+- [x] Basic FastAPI + Neo4j setup
+- [x] /ingest and /query endpoints
+- [x] Simple entity extraction
+- [x] Docker Compose deployment
+
+### v2.1 (Next)
+- [ ] LLM-based entity extraction (OpenAI)
+- [ ] Vector similarity search
+- [ ] Graph visualization API
+- [ ] Redis caching layer
+
+### v2.2
+- [ ] Multi-tenant support
+- [ ] Access control & permissions
+- [ ] Audit logging
+- [ ] Performance monitoring
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 
 ---
 
 ## 🤝 Contributing
 
+<<<<<<< HEAD
 Issues and pull requests are welcome!
+=======
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)
 
 ---
 
 ## 📄 License
 
+<<<<<<< HEAD
 MIT License - see LICENSE file for details
 
 ---
 
 **Built with ❤️ for the OpenClaw community**
+=======
+MIT License - see [LICENSE](LICENSE) file for details.
+
+---
+
+## 💬 Support
+
+- 🐛 [Issue Tracker](https://github.com/yourusername/clawmind-v2/issues)
+- 💡 [Discussions](https://github.com/yourusername/clawmind-v2/discussions)
+- 📧 Email: support@clawmind.io
+
+---
+
+Made with ❤️ for AI agents everywhere.
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)

@@ -186,6 +186,28 @@ class Neo4jService:
                 for index_query in indexes:
                     session.run(index_query)
                     
+                # Create vector index for semantic search (Neo4j 5.11+)
+                # Check if vector index already exists before creating
+                try:
+                    # Create vector index on Memory embeddings
+                    # Dimension: 768 for nomic-embed-text
+                    session.run("""
+                    CREATE VECTOR INDEX memory_embedding IF NOT EXISTS
+                    FOR (m:Memory)
+                    ON (m.embedding)
+                    OPTIONS {indexConfig: {
+                        `vector.dimensions`: 768,
+                        `vector.similarity_function`: 'cosine'
+                    }}
+                    """)
+                    logger.info("Vector index 'memory_embedding' created")
+                except Neo4jError as e:
+                    if "already exists" in str(e) or "already there" in str(e):
+                        logger.info("Vector index already exists")
+                    else:
+                        logger.warning(f"Vector index creation warning: {e}")
+                        # Vector index is optional, continue
+                    
                 logger.info("Neo4j schema initialized")
                 
         except Neo4jError as e:

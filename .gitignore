@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Environment
 .env
 .env.local
@@ -43,3 +44,9 @@ data/
 # OS
 Thumbs.db
 .DS_Store
+=======
+__pycache__/
+*.pyc
+.env
+*.log
+>>>>>>> af26c1c (Initial commit: ClawMind v2 Phase 2 progress - LLM entity extraction + semantic search with Ollama)

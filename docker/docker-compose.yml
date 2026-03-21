@@ -10,7 +10,7 @@ services:
       - "7687:7687"  # Bolt protocol
     environment:
       - NEO4J_AUTH=neo4j/clawmind123
-      - NEO4J_PLUGINS=["apoc", "graph-data-science"]  # APOC + Graph Data Science
+      - NEO4J_PLUGINS=["apoc"]  # APOC only - GDS not needed for vector search
       - NEO4J_dbms_memory_heap_initial__size=512m
       - NEO4J_dbms_memory_heap_max__size=1G
     volumes:
@@ -41,14 +41,19 @@ services:
       - NEO4J_DATABASE=neo4j
       - API_KEY=${CLAWMIND_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-ollama}
+      - OPENAI_BASE_URL=http://host.docker.internal:11434/v1
       - OLLAMA_ENABLED=${OLLAMA_ENABLED:-true}
+      - OLLAMA_HOST=http://host.docker.internal:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:4b}
+      - OLLAMA_EMBEDDING_MODEL=${OLLAMA_EMBEDDING_MODEL:-nomic-embed-text:latest}
       - LOG_LEVEL=info
     depends_on:
       neo4j:
         condition: service_healthy
     volumes:
       - ../backend/app:/app/app:ro  # Development hot-reload
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - clawmind-network
     restart: unless-stopped

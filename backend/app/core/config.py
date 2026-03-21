@@ -114,7 +114,7 @@ class Settings(BaseSettings):
     OPENAI_BASE_URL: Optional[str] = None  # For Ollama: http://localhost:11434/v1
     OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
     OPENAI_MAX_TOKENS: int = 4096
-    OPENAI_TEMPERATURE: float = 0.1
+    OPENAI_TEMPERATURE: float = 0.7
     OPENAI_TIMEOUT: float = 60.0
     OPENAI_RETRY_ATTEMPTS: int = 3
     OPENAI_RETRY_DELAY: float = 1.0
@@ -129,6 +129,7 @@ class Settings(BaseSettings):
     # Security Configuration
     # ==========================================
     API_KEY: Optional[str] = None
+    CLAWMIND_API_KEY: Optional[str] = None
     JWT_SECRET_KEY: Optional[str] = None
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30

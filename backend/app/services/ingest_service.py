@@ -12,8 +12,12 @@ from app.services.neo4j_service import Neo4jService
 from app.services.llm_extractor_optimized import OptimizedLLMEntityExtractor
 from app.services.architect_optimized_extractor import ArchitectOptimizedExtractor
 from app.services.algorithm_optimized_extractor import AlgorithmOptimizedExtractor
+from app.services.two_stage_extractor import TwoStageEntityExtractor
+from app.services.ollama_embedding import OllamaEmbeddingService
+from app.services.content_classifier import ContentClassifier
 from app.models.schemas import IngestRequest, IngestResponse, ProcessingStatus
 from app.core.exceptions import ValidationException, EntityExtractionException
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,16 @@ class IngestService:
         self.optimized_llm_extractor = None
         self.architect_optimized_extractor = None
         self.algorithm_optimized_extractor = None
+        self.two_stage_extractor = None
+        self.embedding_service = None
+        self.content_classifier = None
+        self.content_screener = None
+        # Enable embedding when Ollama is enabled
+        self._enable_embedding = settings.OLLAMA_ENABLED
+        # Enable auto classification when LLM is enabled
+        self._enable_classification = use_llm and settings.OLLAMA_ENABLED
+        # Enable content screening when LLM is enabled
+        self._enable_screening = use_llm and settings.OLLAMA_ENABLED
         
     async def initialize(self):
         """Initialize the ingest service"""
@@ -47,29 +61,60 @@ class IngestService:
         # Ensure Neo4j is initialized
         await self.neo4j.initialize()
         
-        # Initialize LLM extractor if enabled (optimized version with full architect + algorithm optimizations)
+        # Initialize LLM extractor if enabled - use TWO-STAGE pipeline:
+        # 1. Small model fast extraction with retries
+        # 2. Big model fallback if small fails
+        # 3. Robust JSON parsing with regex fallback
         if self.use_llm:
             try:
-                # 三层优化全部启用：
-                # 1. Prompt 优化
-                self.optimized_llm_extractor = OptimizedLLMEntityExtractor()
-                self.optimized_llm_extractor.initialize()
-                
-                # 2. 架构优化
-                self.architect_optimized_extractor = ArchitectOptimizedExtractor()
-                self.architect_optimized_extractor.initialize()
-                
-                # 3. 算法优化
-                self.algorithm_optimized_extractor = AlgorithmOptimizedExtractor()
-                self.algorithm_optimized_extractor.initialize()
-                
-                logger.info("✅ 三层优化 LLM Entity Extractor enabled")
+                self.two_stage_extractor = TwoStageEntityExtractor()
+                self.two_stage_extractor.initialize()
+                logger.info("✅ TWO-STAGE Entity Extractor enabled (small model fast + big model fallback)")
             except Exception as e:
-                logger.warning(f"❌ Failed to initialize optimized LLM extractor: {e}. Falling back to rule-based extraction.")
+                logger.warning(f"❌ Failed to initialize two-stage extractor: {e}. Falling back to rule-based extraction.")
                 self.use_llm = False
         
+        # Initialize embedding service when Ollama is enabled
+        if self._enable_embedding:
+            try:
+                self.embedding_service = OllamaEmbeddingService()
+                self.embedding_service.initialize()
+                # Test health check (must await async method)
+                if await self.embedding_service.health_check():
+                    logger.info("✅ Ollama Embedding Service enabled for semantic search")
+                else:
+                    logger.warning("⚠️  Ollama Embedding Service health check failed")
+                    self._enable_embedding = False
+            except Exception as e:
+                logger.warning(f"❌ Failed to initialize embedding service: {e}. Semantic search disabled.")
+                self._enable_embedding = False
+        
+        # Initialize content classifier when LLM is enabled
+        if self._enable_classification:
+            try:
+                from app.services.content_classifier import ContentClassifier
+                from openai import OpenAI
+                self.content_classifier = ContentClassifier()
+                self.content_classifier.initialize()
+                logger.info("✅ Content Classifier enabled for auto-categorization")
+            except Exception as e:
+                logger.warning(f"❌ Failed to initialize content classifier: {e}. Auto-categorization disabled.")
+                self._enable_classification = False
+        
+        # Initialize content screener when LLM is enabled
+        if self._enable_screening:
+            try:
+                from app.services.content_screener import ContentScreener
+                from openai import OpenAI
+                self.content_screener = ContentScreener()
+                self.content_screener.initialize()
+                logger.info("✅ Content Screener enabled for automatic filtering")
+            except Exception as e:
+                logger.warning(f"❌ Failed to initialize content screener: {e}. Content filtering disabled.")
+                self._enable_screening = False
+        
         self._initialized = True
-        logger.info(f"IngestService initialized (LLM: {'enabled' if self.use_llm else 'disabled'})")
+        logger.info(f"IngestService initialized (LLM: {'enabled' if self.use_llm else 'disabled'}, Embedding: {'enabled' if self._enable_embedding else 'disabled'}, Classification: {'enabled' if self._enable_classification else 'disabled'}, Screening: {'enabled' if self._enable_screening else 'disabled'})")
         
     async def ingest(self, request: IngestRequest) -> IngestResponse:
         """
@@ -91,11 +136,35 @@ class IngestService:
             # 2. Validate content
             if not request.content or not request.content.strip():
                 raise ValidationException("Content cannot be empty")
-                
+            
+            # 2.5 Screen content if screening enabled
+            content_rejected = False
+            screening_issues = []
+            if self.use_llm and self.content_screener and self.optimized_llm_extractor:
+                client = self.optimized_llm_extractor.client
+                if client:
+                    should_accept, score, issues, reason = await self.content_screener.screen(
+                        request.content, client
+                    )
+                    if not should_accept:
+                        content_rejected = True
+                        screening_issues = issues
+                        logger.info(f"Content rejected by screening: {issues} - {reason}")
+            
             # 3. Preprocess content
             step1 = time.time()
             processed_content = self._preprocess_content(request)
             logger.info(f"[PERF] Preprocess took {(time.time() - step1)*1000:.2f}ms")
+            
+            # If content was rejected by screening, return error
+            if content_rejected:
+                logger.warning(f"Ingest {ingest_id} rejected: {screening_issues}")
+                return IngestResponse(
+                    id=ingest_id,
+                    status=ProcessingStatus.FAILED,
+                    message=f"Content rejected by content screening: {', '.join(screening_issues)}",
+                    created_at=datetime.utcnow(),
+                )
             
             # 4. Extract entities and relations (optimized with context)
             step2 = time.time()
@@ -300,30 +369,19 @@ class IngestService:
                 "properties": {"created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp}
             })
         
-        # 3. Optimized LLM extraction with context
-        if self.optimized_llm_extractor:
+        # 3. TWO-STAGE LLM extraction with robust fallback
+        if self.two_stage_extractor:
             try:
-                # Get existing entities for context (avoid duplicates)
-                existing_entities = self.optimized_llm_extractor.get_entity_context(user_id or "global")
-                
-                # Call optimized extractor
-                llm_result = self.optimized_llm_extractor.extract(
-                    text=content,
-                    user_id=user_id,
-                    existing_entities=existing_entities,
-                    max_entities=15
-                )
-                
-                # Update cache with newly extracted entities
-                if llm_result.get('entities'):
-                    self.optimized_llm_extractor.update_entity_cache(
-                        user_id or "global",
-                        llm_result['entities']
-                    )
+                # Two-stage extraction:
+                # 1. Small model tries fast extraction with retries
+                # 2. Big model fallback if small fails
+                # 3. Robust JSON parsing with regex fallback
+                llm_result = self.two_stage_extractor.extract(content, max_retries=3)
+                extracted_entities, extracted_relations = llm_result
                 
                 # Create nodes for extracted entities
                 entity_name_to_id = {}
-                for entity_data in llm_result.get('entities', []):
+                for entity_data in extracted_entities:
                     entity_type = entity_data.get('type', 'Entity').capitalize()
                     entity_name = entity_data['name']
                     entity_id = f"{entity_type.lower()}_{entity_name.lower().replace(' ', '_')}"
@@ -338,7 +396,7 @@ class IngestService:
                             "id": entity_id,
                             "name": entity_name,
                             "description": entity_data.get('description', ''),
-                            "confidence": entity_data.get('confidence', 0.7),
+                            "confidence": entity_data.get('conf', 0.7),
                             **entity_data.get('properties', {})
                         }
                     })
@@ -351,38 +409,39 @@ class IngestService:
                         "source": memory_id,
                         "target": entity_id,
                         "properties": {
-                            "confidence": entity_data.get('confidence', 0.7),
+                            "confidence": entity_data.get('conf', 0.7),
                             "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
                         }
                     })
                 
                 # Create relations from LLM extraction
-                for rel_data in llm_result.get('relations', []):
-                    source_name = rel_data['source']
-                    target_name = rel_data['target']
-                    
-                    if source_name in entity_name_to_id and target_name in entity_name_to_id:
-                        source_id = entity_name_to_id[source_name]
-                        target_id = entity_name_to_id[target_name]
-                        
-                        entities.append({
-                            "id": f"rel_{uuid4().hex[:8]}",
-                            "type": "Relation",
-                            "relation_type": rel_data.get('type', 'RELATED_TO'),
-                            "source": source_id,
-                            "target": target_id,
-                            "properties": {
-                                "description": rel_data.get('description', ''),
-                                "confidence": rel_data.get('confidence', 0.6),
-                                "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
-                            }
-                        })
+                for rel_str in extracted_relations:
+                    # Relation format: "Source TYPE Target"
+                    parts = rel_str.split()
+                    if len(parts) >= 3:
+                        source_name = parts[0]
+                        rel_type = parts[1]
+                        target_name = " ".join(parts[2:])
+                        if source_name in entity_name_to_id and target_name in entity_name_to_id:
+                            source_id = entity_name_to_id[source_name]
+                            target_id = entity_name_to_id[target_name]
+                            
+                            entities.append({
+                                "id": f"rel_{uuid4().hex[:8]}",
+                                "type": "Relation",
+                                "relation_type": rel_type,
+                                "source": source_id,
+                                "target": target_id,
+                                "properties": {
+                                    "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+                                }
+                            })
                 
-                logger.info(f"Optimized LLM extraction: {len(llm_result.get('entities', []))} entities, {len(llm_result.get('relations', []))} relations")
+                logger.info(f"Two-stage LLM extraction: {len(extracted_entities)} entities, {len(extracted_relations)} relations")
                 
             except Exception as e:
-                logger.error(f"Optimized LLM extraction failed, falling back: {e}")
-                # Fallback to simple extraction
+                logger.error(f"Two-stage LLM extraction failed, falling back to simple extraction: {e}")
+                # Fallback to simple extraction - already added Memory and User
                 entities.extend(self._extract_entities_simple(processed, request)[len(entities):])
         
         return entities
@@ -401,6 +460,48 @@ class IngestService:
         # Separate nodes and relations
         nodes = [e for e in entities if e["type"] != "Relation"]
         relations = [e for e in entities if e["type"] == "Relation"]
+        
+        # Generate embedding for Memory content if embedding enabled
+        if self._enable_embedding and self.embedding_service:
+            # Find all Memory nodes (there should be exactly one per ingest)
+            # Update in-place in the nodes list
+            memory_count = 0
+            for i, node in enumerate(nodes):
+                if "Memory" in node.get("labels", []):
+                    memory_count += 1
+                    content = node["properties"].get("content", "")
+                    if content:
+                        try:
+                            embedding = await self.embedding_service.embed_text(content)
+                            if embedding:
+                                # Add embedding to Memory properties (update in place)
+                                nodes[i]["properties"]["embedding"] = embedding
+                                logger.info(f"✅ Generated embedding: {len(embedding)} dimensions for memory {node['id']}")
+                        except Exception as e:
+                            logger.warning(f"❌ Failed to generate embedding for {node['id']}: {e}")
+            logger.info(f"Processed {memory_count} memory nodes for embedding")
+        
+        # Auto-classify content if classification enabled
+        if self._enable_classification and self.content_classifier and self.optimized_llm_extractor:
+            # Use the already initialized OpenAI client from LLM extractor
+            client = self.optimized_llm_extractor.client
+            if client:
+                # Find Memory nodes and classify
+                for i, node in enumerate(nodes):
+                    if "Memory" in node.get("labels", []):
+                        content = node["properties"].get("content", "")
+                        if content and len(content.strip()) > 10:
+                            try:
+                                category, confidence, reason = await self.content_classifier.classify(
+                                    content, client
+                                )
+                                # Add classification to Memory properties
+                                nodes[i]["properties"]["category"] = category
+                                nodes[i]["properties"]["classification_confidence"] = confidence
+                                nodes[i]["properties"]["classification_reason"] = reason
+                                logger.info(f"✅ Classified memory {node['id']} as '{category}' (confidence: {confidence:.2f})")
+                            except Exception as e:
+                                logger.warning(f"❌ Failed to classify content for {node['id']}: {e}")
         
         # Create nodes
         for node in nodes:

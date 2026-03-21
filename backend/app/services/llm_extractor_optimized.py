@@ -25,19 +25,35 @@ class OptimizedLLMEntityExtractor:
     """
     
     # Optimized system prompt (structured, concise)
-    _SYSTEM_PROMPT = """Role: Knowledge Graph Engineer.
-Task: Extract entities and relationships from text.
+    # For local models: more explicit instructions about JSON output
+    _SYSTEM_PROMPT = """You are a Knowledge Graph Engineer.
+Extract entities and relationships from the given text.
 
-Entity Types: Person,Org,Technology,Concept,Location,Document
-Relation Types: USES,CREATED_BY,PART_OF,RELATED,MENTIONS,LOCATED_IN,FOLLOWS
+ENTITY TYPES: Person, Organization, Technology, Concept, Location, Document
+RELATION TYPES: USES, CREATED_BY, PART_OF, RELATED, MENTIONS, LOCATED_IN, FOLLOWS
 
-Output JSON: {entities:[{name,type,conf}],relations:[{source,target,type,conf}]}
+CRITICAL INSTRUCTION:
+YOU MUST OUTPUT ONLY A VALID JSON OBJECT.
+DO NOT ADD ANY EXPLANATION, COMMENTS, OR MARKDOWN.
+DO NOT USE BACKTICKS OR CODE BLOCKS.
+JUST PURE JSON.
 
-Rules:
-- Max 15 entities
-- conf: 0.0-1.0 (certainty)
-- Focus on NEW entities (avoid duplicates)
-- Extract clear relationships"""
+JSON FORMAT:
+{
+  "entities": [
+    {"name": "ExampleName", "type": "Technology", "conf": 0.9}
+  ],
+  "relations": [
+    {"source": "ExampleName", "target": "AnotherName", "type": "USES", "conf": 0.8}
+  ]
+}
+
+RULES:
+- Extract MAXIMUM 15 entities
+- conf: confidence score between 0.0 and 1.0 (higher = more certain)
+- Only extract NEW entities that are not in the existing list
+- Extract only clear, certain relationships
+- NO TEXT BEFORE OR AFTER THE JSON"""
 
     # Cache for system message
     _cached_system_message = None
@@ -128,8 +144,8 @@ Rules:
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
-                temperature=0.2,  # Lower for consistency
-                max_tokens=1000,  # Limit output tokens
+                temperature=settings.OPENAI_TEMPERATURE,  # Use configured temperature from settings
+                max_tokens=1000,  # Limit output tokens (enough for JSON output)
                 response_format={"type": "json_object"}
             )
             
@@ -186,9 +202,30 @@ Rules:
         result_text: str,
         existing_entities: Optional[Dict[str, List[str]]]
     ) -> Dict[str, Any]:
-        """Parse and filter out duplicate entities"""
+        """Parse and filter out duplicate entities
+        Robust JSON extraction - handles extra text around JSON
+        """
         try:
+            # First try: direct parse
             result = json.loads(result_text)
+        except json.JSONDecodeError:
+            # Second try: extract JSON block between curly braces
+            logger.warning(f"Direct JSON parse failed, trying to extract JSON from: {result_text[:100]}...")
+            import re
+            # Find anything that looks like a JSON object
+            matches = re.findall(r'\{[\s\S]*\}', result_text)
+            if matches:
+                # Take the largest match (should be the full JSON)
+                match = max(matches, key=len)
+                try:
+                    result = json.loads(match)
+                    logger.info("✅ Successfully extracted JSON from text")
+                except json.JSONDecodeError:
+                    logger.error(f"Still invalid JSON after extraction: {match[:100]}...")
+                    return {'entities': [], 'relations': []}
+            else:
+                logger.error(f"No JSON object found in output: {result_text[:100]}...")
+                return {'entities': [], 'relations': []}
             
             # Normalize and filter entities
             entities = []
