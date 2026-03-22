@@ -138,7 +138,7 @@ async def test_entity_extraction():
         
         request = IngestRequest(
             content=test_case['content'],
-            source="performance_test",
+            source="import",
             user_id="test_user_algorithm_eng"
         )
         

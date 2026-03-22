@@ -1,10 +1,11 @@
 """
 ClawMind v2 - Query API Routes
 """
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException
 from typing import Optional
 import logging
 from datetime import datetime
+from neo4j import GraphDatabase
 
 from app.models.schemas import QueryRequest, QueryResponse, QueryResult
 from app.services.neo4j_service import Neo4jService
@@ -17,8 +18,25 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/query", tags=["query"])
 
-# Global embedding service instance (lazy initialized)
+# Global service instances (lazy initialized)
 _embedding_service = None
+_neo4j_service = None
+_search_service = None
+
+
+def _get_neo4j_service() -> Neo4jService:
+    global _neo4j_service
+    if _neo4j_service is None:
+        _neo4j_service = Neo4jService()
+        # Neo4j doesn't need async init - synchronous initialize works here
+        _neo4j_service._driver = GraphDatabase.driver(
+            settings.NEO4J_URI,
+            auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD)
+        )
+        _neo4j_service._driver.verify_connectivity()
+        _neo4j_service._initialized = True
+        logger.info("Neo4jService initialized")
+    return _neo4j_service
 
 
 def _get_embedding_service() -> Optional[OllamaEmbeddingService]:
@@ -36,8 +54,10 @@ def _get_embedding_service() -> Optional[OllamaEmbeddingService]:
     return _embedding_service
 
 
+from app.services.neo4j_service import Neo4jService
+
 def _get_search_service(
-    neo4j_service: Neo4jService = Depends(_get_embedding_service),
+    neo4j_service: Neo4jService = Depends(_get_neo4j_service),
     embedding_service: Optional[OllamaEmbeddingService] = Depends(_get_embedding_service),
 ) -> SearchService:
     global _search_service
@@ -58,7 +78,7 @@ async def query_knowledge(
     mode: str = Query(default="hybrid", enum=["semantic", "graph", "hybrid"]),
     user_id: Optional[str] = Query(default=None, description="Filter by user ID"),
     limit: int = Query(default=10, ge=1, le=100, description="Max number of results to return"),
-    neo4j_service: Neo4jService = Depends(_get_search_service),
+    search_service: SearchService = Depends(_get_search_service),
 ):
     """Query the knowledge graph"""
     start_time = datetime.utcnow()
@@ -69,29 +89,70 @@ async def query_knowledge(
 
         results = []
 
-        # Search Memories
-        memory_query = """
-        MATCH (m:Memory)
-        WHERE m.content CONTAINS $keyword
-        """
+        # Split query into keywords and match all
+        # All keywords must be present (case-insensitive)
+        # Also handle Chinese words that are written together without spaces
+        from typing import List
+        import re
+        
+        # First split by spaces
+        space_tokens = [w.strip() for w in q.split() if len(w.strip()) > 0]
+        
+        # For each token, if it contains Chinese characters, split into individual characters/words
+        # Simple approach: extract all Chinese character sequences and split into 2-gram chunks
+        keywords: List[str] = []
+        for token in space_tokens:
+            # Find all Chinese character sequences
+            chinese_sequences = re.findall(r'[\u4e00-\u9fff]+', token)
+            if chinese_sequences:
+                for seq in chinese_sequences:
+                    # Add the full sequence
+                    keywords.append(seq)
+                    # Add 2-gram chunks for partial matching
+                    if len(seq) >= 2:
+                        for i in range(len(seq) - 1):
+                            keywords.append(seq[i:i+2])
+            # Add non-Chinese tokens as-is
+            non_chinese = re.sub(r'[\u4e00-\u9fff]+', '', token)
+            if len(non_chinese.strip()) > 0:
+                keywords.append(non_chinese.strip())
+        
+        # Remove duplicates and empty
+        keywords = list(set([k.lower() for k in keywords if len(k) > 0]))
+        
+        # Build query with multiple keyword conditions
+        conditions = []
+        params = {}
+        for i, keyword in enumerate(keywords):
+            conditions.append(f"toLower(m.content) CONTAINS toLower($kw{i})")
+            params[f"kw{i}"] = keyword
 
         if user_id:
-            memory_query += " AND m.user_id = $user_id"
+            conditions.append("m.user_id = $user_id")
 
-        memory_query += """
+        params["limit"] = limit
+        params["user_id"] = user_id
+
+        memory_query = "MATCH (m:Memory)\nWHERE\n  " + "\n  AND\n  ".join(conditions) + """
+
         RETURN m.id AS id, m.content AS content, m.created_at AS created_at,
                m.user_id AS user_id, m.source AS source
         ORDER BY m.created_at DESC
         LIMIT $limit
         """
 
-        memory_results = neo4j_service.run_query(
+        # For now, use keyword search regardless of mode
+        # Full semantic vector search is implemented in search_service.semantic_search()
+        # TODO: Integrate vector search properly here
+        
+        # Get neo4j directly from search_service constructor
+        neo4j = search_service.neo4j
+        if not neo4j._initialized:
+            neo4j.initialize()
+        
+        memory_results = neo4j.run_query(
             memory_query,
-            {
-                "keyword": q,
-                "user_id": user_id,
-                "limit": limit,
-            }
+            params
         )
 
         for record in memory_results:
