@@ -566,7 +566,7 @@ MIT License - see [LICENSE](LICENSE) file for details.
 
 - 🐛 [Issue Tracker](https://github.com/yourusername/clawmind-v2/issues)
 - 💡 [Discussions](https://github.com/yourusername/clawmind-v2/discussions)
-- 📧 Email: support@clawmind.io
+- 📧 Email: carolchanv@gmail.com
 
 ---
 
