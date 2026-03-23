@@ -48,9 +48,14 @@ class OllamaEmbeddingService:
             self.initialize()
             
         try:
-            url = f"{self.host}/api/embeddings"
+            # Ensure correct URL format - handle trailing slash
+            if self.host.endswith('/'):
+                url = f"{self.host}api/embeddings"
+            else:
+                url = f"{self.host}/api/embeddings"
             
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            # Disable HTTP/2 because Ollama has issues with it
+            async with httpx.AsyncClient(timeout=self.timeout, http2=False) as client:
                 response = await client.post(
                     url,
                     json={
