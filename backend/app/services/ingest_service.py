@@ -140,8 +140,8 @@ class IngestService:
             # 2.5 Screen content if screening enabled
             content_rejected = False
             screening_issues = []
-            if self.use_llm and self.content_screener and self.optimized_llm_extractor:
-                client = self.optimized_llm_extractor.client
+            if self.use_llm and self.content_screener and self.two_stage_extractor:
+                client = self.two_stage_extractor.client
                 if client:
                     should_accept, score, issues, reason = await self.content_screener.screen(
                         request.content, client
@@ -370,82 +370,95 @@ class IngestService:
                 "properties": {"created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp}
             })
         
-        # 3. TWO-STAGE LLM extraction with robust fallback
+        # 3. TWO-STAGE LLM extraction with robust fallback and timeout
         if self.two_stage_extractor:
             try:
-                # Two-stage extraction:
-                # 1. Small model tries fast extraction with retries
-                # 2. Big model fallback if small fails
-                # 3. Robust JSON parsing with regex fallback
-                llm_result = self.two_stage_extractor.extract(content, max_retries=3)
-                extracted_entities, extracted_relations = llm_result
-                
-                # Create nodes for extracted entities
-                entity_name_to_id = {}
-                for entity_data in extracted_entities:
-                    entity_type = entity_data.get('type', 'Entity').capitalize()
-                    entity_name = entity_data['name']
-                    entity_id = f"{entity_type.lower()}_{entity_name.lower().replace(' ', '_')}"
+                # Add timeout protection for LLM extraction - can be slow for large content
+                import asyncio
+                llm_result = await asyncio.wait_for(
+                    self._extract_with_two_stage(content),
+                    timeout=300  # 5 minutes max for LLM extraction (large document)
+                )
+                if llm_result:
+                    extracted_entities, extracted_relations = llm_result
                     
-                    entity_name_to_id[entity_name] = entity_id
-                    
-                    entities.append({
-                        "id": entity_id,
-                        "type": entity_type,
-                        "labels": [entity_type, "Entity"],
-                        "properties": {
+                    # Create nodes for extracted entities
+                    entity_name_to_id = {}
+                    for entity_data in extracted_entities:
+                        entity_type = entity_data.get('type', 'Entity').capitalize()
+                        entity_name = entity_data['name']
+                        entity_id = f"{entity_type.lower()}_{entity_name.lower().replace(' ', '_')}"
+                        
+                        entity_name_to_id[entity_name] = entity_id
+                        
+                        entities.append({
                             "id": entity_id,
-                            "name": entity_name,
-                            "description": entity_data.get('description', ''),
-                            "confidence": entity_data.get('conf', 0.7),
-                            **entity_data.get('properties', {})
-                        }
-                    })
+                            "type": entity_type,
+                            "labels": [entity_type, "Entity"],
+                            "properties": {
+                                "id": entity_id,
+                                "name": entity_name,
+                                "description": entity_data.get('description', ''),
+                                "confidence": entity_data.get('conf', 0.7),
+                                **entity_data.get('properties', {})
+                            }
+                        })
+                        
+                        # Relation: Memory -> MENTIONS -> Entity
+                        entities.append({
+                            "id": f"rel_{uuid4().hex[:8]}",
+                            "type": "Relation",
+                            "relation_type": "MENTIONS",
+                            "source": memory_id,
+                            "target": entity_id,
+                            "properties": {
+                                "confidence": entity_data.get('conf', 0.7),
+                                "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+                            }
+                        })
                     
-                    # Relation: Memory -> MENTIONS -> Entity
-                    entities.append({
-                        "id": f"rel_{uuid4().hex[:8]}",
-                        "type": "Relation",
-                        "relation_type": "MENTIONS",
-                        "source": memory_id,
-                        "target": entity_id,
-                        "properties": {
-                            "confidence": entity_data.get('conf', 0.7),
-                            "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
-                        }
-                    })
-                
-                # Create relations from LLM extraction
-                for rel_str in extracted_relations:
-                    # Relation format: "Source TYPE Target"
-                    parts = rel_str.split()
-                    if len(parts) >= 3:
-                        source_name = parts[0]
-                        rel_type = parts[1]
-                        target_name = " ".join(parts[2:])
-                        if source_name in entity_name_to_id and target_name in entity_name_to_id:
-                            source_id = entity_name_to_id[source_name]
-                            target_id = entity_name_to_id[target_name]
-                            
-                            entities.append({
-                                "id": f"rel_{uuid4().hex[:8]}",
-                                "type": "Relation",
-                                "relation_type": rel_type,
-                                "source": source_id,
-                                "target": target_id,
-                                "properties": {
-                                    "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
-                                }
-                            })
-                
-                logger.info(f"Two-stage LLM extraction: {len(extracted_entities)} entities, {len(extracted_relations)} relations")
-                
+                    # Create relations from LLM extraction
+                    for rel_str in extracted_relations:
+                        # Relation format: "Source TYPE Target"
+                        parts = rel_str.split()
+                        if len(parts) >= 3:
+                            source_name = parts[0]
+                            rel_type = parts[1]
+                            target_name = " ".join(parts[2:])
+                            if source_name in entity_name_to_id and target_name in entity_name_to_id:
+                                source_id = entity_name_to_id[source_name]
+                                target_id = entity_name_to_id[target_name]
+                                
+                                entities.append({
+                                    "id": f"rel_{uuid4().hex[:8]}",
+                                    "type": "Relation",
+                                    "relation_type": rel_type,
+                                    "source": source_id,
+                                    "target": target_id,
+                                    "properties": {
+                                        "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+                                    }
+                                })
+                    
+                    logger.info(f"Two-stage LLM extraction: {len(extracted_entities)} entities, {len(extracted_relations)} relations")
+            except asyncio.TimeoutError:
+                logger.error(f"⏱️ LLM extraction timed out after 5 minutes, falling back to simple extraction")
+                # Fallback to simple extraction - already added Memory and User
+                entities.extend(self._extract_entities_simple(processed, request)[len(entities):])
             except Exception as e:
                 logger.error(f"Two-stage LLM extraction failed, falling back to simple extraction: {e}")
                 # Fallback to simple extraction - already added Memory and User
                 entities.extend(self._extract_entities_simple(processed, request)[len(entities):])
         
         return entities
+    
+    async def _extract_with_two_stage(self, content: str):
+        """Wrapper for two-stage extraction with proper error handling"""
+        # Two-stage extraction:
+        # 1. Small model tries fast extraction with retries
+        # 2. Big model fallback if small fails
+        # 3. Robust JSON parsing with regex fallback
+        return self.two_stage_extractor.extract(content, max_retries=3)
         
     async def _persist_to_graph(
         self,
@@ -463,6 +476,7 @@ class IngestService:
         relations = [e for e in entities if e["type"] == "Relation"]
         
         # Generate embedding for Memory content if embedding enabled
+        # With timeout and error handling for large batch stability
         if self._enable_embedding and self.embedding_service:
             # Find all Memory nodes (there should be exactly one per ingest)
             # Update in-place in the nodes list
@@ -472,20 +486,32 @@ class IngestService:
                     memory_count += 1
                     content = node["properties"].get("content", "")
                     if content:
+                        # Add timeout protection for embedding generation
+                        # Ollama can be slow for large texts
                         try:
-                            embedding = await self.embedding_service.embed_text(content)
+                            # Wrap in timeout to avoid hanging forever
+                            import asyncio
+                            embedding = await asyncio.wait_for(
+                                self.embedding_service.embed_text(content),
+                                timeout=120  # 2 minutes max for embedding
+                            )
                             if embedding:
                                 # Add embedding to Memory properties (update in place)
                                 nodes[i]["properties"]["embedding"] = embedding
                                 logger.info(f"✅ Generated embedding: {len(embedding)} dimensions for memory {node['id']}")
+                        except asyncio.TimeoutError:
+                            logger.warning(f"⏱️ Embedding timed out after 120s for {node['id']} (content too large). Skipping embedding but still saving without it.")
+                            # Don't fail the whole ingest - just skip embedding
                         except Exception as e:
-                            logger.warning(f"❌ Failed to generate embedding for {node['id']}: {e}")
+                            logger.warning(f"❌ Failed to generate embedding for {node['id']}: {e}. Skipping embedding but still saving content.")
+                            # Don't fail the whole batch because embedding failed - content is still saved without embedding
             logger.info(f"Processed {memory_count} memory nodes for embedding")
         
         # Auto-classify content if classification enabled
-        if self._enable_classification and self.content_classifier and self.optimized_llm_extractor:
+        # With timeout protection for LLM calls
+        if self._enable_classification and self.content_classifier and self.two_stage_extractor:
             # Use the already initialized OpenAI client from LLM extractor
-            client = self.optimized_llm_extractor.client
+            client = self.two_stage_extractor.client
             if client:
                 # Find Memory nodes and classify
                 for i, node in enumerate(nodes):
@@ -493,16 +519,23 @@ class IngestService:
                         content = node["properties"].get("content", "")
                         if content and len(content.strip()) > 10:
                             try:
-                                category, confidence, reason = await self.content_classifier.classify(
-                                    content, client
+                                # Add timeout to avoid hanging on slow LLM responses
+                                import asyncio
+                                category, confidence, reason = await asyncio.wait_for(
+                                    self.content_classifier.classify(content, client),
+                                    timeout=180  # 3 minutes max for classification
                                 )
                                 # Add classification to Memory properties
                                 nodes[i]["properties"]["category"] = category
                                 nodes[i]["properties"]["classification_confidence"] = confidence
                                 nodes[i]["properties"]["classification_reason"] = reason
                                 logger.info(f"✅ Classified memory {node['id']} as '{category}' (confidence: {confidence:.2f})")
+                            except asyncio.TimeoutError:
+                                logger.warning(f"⏱️ Classification timed out after 180s for {node['id']}. Skipping but still saving content.")
+                                # Continue without classification - don't fail the whole ingest
                             except Exception as e:
-                                logger.warning(f"❌ Failed to classify content for {node['id']}: {e}")
+                                logger.warning(f"❌ Failed to classify content for {node['id']}: {e}. Skipping but still saving content.")
+                                # Continue without classification - don't fail the whole batch because of this
         
         # Create nodes
         for node in nodes:

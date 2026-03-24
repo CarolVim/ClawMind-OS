@@ -1,57 +1,36 @@
-# ClawMind v2 - Docker Image
-# Multi-stage build for production optimization
+# ClawMind API Dockerfile
+# Uses python 3.11 with uv for fast dependency installation
 
-FROM python:3.11-slim as base
+FROM python:3.11-slim
 
-# Set environment variables
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    locales \
-    && rm -rf /var/lib/apt/lists/* \
-    && localedef -i zh_CN -c -f UTF-8 zh_CN.UTF-8
-
-# Set work directory
+# Set working directory
 WORKDIR /app
 
-# ============= Dependencies Stage =============
-FROM base as deps
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    gcc \
+    ffmpeg \
+    wget \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements
+# Install yt-dlp for video downloading
+RUN wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O /usr/local/bin/yt-dlp \
+    && chmod a+x /usr/local/bin/yt-dlp
+
+# Install uv
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+
+# Copy dependency configuration
 COPY requirements.txt .
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# ============= Production Stage =============
-FROM base as production
-
-# Copy installed dependencies from deps stage
-COPY --from=deps /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
-COPY --from=deps /usr/local/bin /usr/local/bin
+# Install dependencies
+RUN uv pip install --system -r requirements.txt
 
 # Copy application code
-COPY ./app ./app
-COPY start.py .
-
-# Create non-root user for security
-RUN useradd -m -u 1000 clawmind && \
-    chown -R clawmind:clawmind /app
-USER clawmind
+COPY . .
 
 # Expose port
 EXPOSE 8000
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
-
-# Start command
-CMD ["python", "start.py"]
+# Start server
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

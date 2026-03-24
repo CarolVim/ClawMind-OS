@@ -1,0 +1,15 @@
+# ClawMind Web UI Dockerfile
+# Just serve static files with nginx
+# Separate web container from API backend for development
+
+FROM nginx:alpine
+
+# Copy static files from build context
+COPY ../static /usr/share/nginx/html
+COPY ../static/index.html /usr/share/nginx/html
+
+# Expose port
+EXPOSE 80
+
+# Start nginx
+CMD ["nginx", "-g", "daemon off;"]

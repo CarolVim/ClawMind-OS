@@ -74,10 +74,10 @@ def _get_search_service(
     description="Search the knowledge graph using natural language query"
 )
 async def query_knowledge(
-    q: str = Query(..., min_length=1, description="Query string"),
-    mode: str = Query(default="hybrid", enum=["semantic", "graph", "hybrid"]),
-    user_id: Optional[str] = Query(default=None, description="Filter by user ID"),
-    limit: int = Query(default=10, ge=1, le=100, description="Max number of results to return"),
+    q: str = Query(..., description="Query string (empty for all results)"),
+    mode: str = Query("hybrid", description="Search mode", enum=["semantic", "graph", "hybrid"]),
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    limit: int = Query(10, description="Max number of results to return", ge=1, le=100),
     search_service: SearchService = Depends(_get_search_service),
 ):
     """Query the knowledge graph"""
@@ -86,7 +86,6 @@ async def query_knowledge(
     try:
         # Simple keyword search for MVP
         # In production, this would use vector search + graph traversal
-
         results = []
 
         # Split query into keywords and match all
@@ -94,10 +93,10 @@ async def query_knowledge(
         # Also handle Chinese words that are written together without spaces
         from typing import List
         import re
-        
+
         # First split by spaces
         space_tokens = [w.strip() for w in q.split() if len(w.strip()) > 0]
-        
+
         # For each token, if it contains Chinese characters, split into individual characters/words
         # Simple approach: extract all Chinese character sequences and split into 2-gram chunks
         keywords: List[str] = []
@@ -116,10 +115,10 @@ async def query_knowledge(
             non_chinese = re.sub(r'[\u4e00-\u9fff]+', '', token)
             if len(non_chinese.strip()) > 0:
                 keywords.append(non_chinese.strip())
-        
+
         # Remove duplicates and empty
         keywords = list(set([k.lower() for k in keywords if len(k) > 0]))
-        
+
         # Build query with multiple keyword conditions
         conditions = []
         params = {}
@@ -133,8 +132,14 @@ async def query_knowledge(
         params["limit"] = limit
         params["user_id"] = user_id
 
-        memory_query = "MATCH (m:Memory)\nWHERE\n  " + "\n  AND\n  ".join(conditions) + """
+        # Build WHERE clause - handle empty conditions (return all results)
+        whereClause = ""
+        if len(conditions) > 0:
+            whereClause = "WHERE\n  " + "\n  AND\n  ".join(conditions)
 
+        memory_query = f"""
+        MATCH (m:Memory)
+        {whereClause}
         RETURN m.id AS id, m.content AS content, m.created_at AS created_at,
                m.user_id AS user_id, m.source AS source
         ORDER BY m.created_at DESC
@@ -144,12 +149,12 @@ async def query_knowledge(
         # For now, use keyword search regardless of mode
         # Full semantic vector search is implemented in search_service.semantic_search()
         # TODO: Integrate vector search properly here
-        
+
         # Get neo4j directly from search_service constructor
         neo4j = search_service.neo4j
         if not neo4j._initialized:
             neo4j.initialize()
-        
+
         memory_results = neo4j.run_query(
             memory_query,
             params
@@ -220,3 +225,59 @@ async def update_feedback(
         "is_useful": feedback.is_useful,
         "new_popularity": result["new_popularity"],
     }
+
+
+# Statistics response model
+from pydantic import BaseModel
+
+class StatsResponse(BaseModel):
+    total_memories: int
+    total_entities: int
+    total_relations: int
+
+@router.get(
+    "/stats",
+    response_model=StatsResponse,
+    summary="Get overall database statistics",
+    description="Count total nodes and relations for dashboard"
+)
+async def get_stats(
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    neo4j_service: Neo4jService = Depends(_get_neo4j_service),
+):
+    """Get overall database statistics for dashboard"""
+    try:
+        # Build query with optional user filter
+        where_clause = ""
+        params = {}
+        if user_id:
+            where_clause = "WHERE m.user_id = $user_id"
+            params["user_id"] = user_id
+        
+        # Count all three types
+        query = f"""
+        MATCH (m:Memory) {where_clause}
+        RETURN count(m) as total_memories
+        """
+        result = neo4j_service.run_query(query, params)
+        total_memories = result[0]["total_memories"]
+        
+        # Count entities
+        query = "MATCH (e:Entity) RETURN count(e) as total_entities"
+        result = neo4j_service.run_query(query, {})
+        total_entities = result[0]["total_entities"]
+        
+        # Count relationships
+        query = "MATCH ()-[r]->() RETURN count(r) as total_relations"
+        result = neo4j_service.run_query(query, {})
+        total_relations = result[0]["total_relations"]
+        
+        return StatsResponse(
+            total_memories=total_memories,
+            total_entities=total_entities,
+            total_relations=total_relations
+        )
+        
+    except Exception as e:
+        logger.error(f"Failed to get stats: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to get stats: {e}")

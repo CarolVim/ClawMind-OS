@@ -175,3 +175,22 @@ class HealthResponse(BaseModel):
     version: str = Field(..., description="API version")
     components: Dict[str, Dict[str, Any]] = Field(..., description="Component health details")
     timestamp: datetime = Field(..., description="Health check timestamp")
+
+
+class ExtractionRequest(BaseModel):
+    """Request schema for entity and relation extraction"""
+    content: str = Field(..., min_length=1, description="Text content to extract entities from")
+    user_id: Optional[str] = Field(default=None, description="User identifier")
+    force_model: Optional[Literal["small", "big"]] = Field(default=None, description="Force specific model (skip routing)")
+
+
+class ExtractionResponse(BaseModel):
+    """Response schema for extraction operation"""
+    success: bool = Field(..., description="Whether extraction succeeded")
+    model_routed_to: str = Field(..., description="Which model was routed to")
+    routing_reason: str = Field(..., description="Reason for this routing decision")
+    entities: List[ExtractedEntity] = Field(default_factory=list, description="Extracted entities")
+    relations: List[str] = Field(default_factory=list, description="Extracted relations (format: 'Source TYPE Target')")
+    took_ms: int = Field(..., description="Extraction time in milliseconds")
+    message: str = Field(..., description="Status message")
+    error: Optional[str] = Field(default=None, description="Error message if failed")

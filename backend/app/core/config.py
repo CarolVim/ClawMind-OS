@@ -73,7 +73,9 @@ class Settings(BaseSettings):
     # File Upload Configuration
     # ==========================================
     UPLOAD_ENABLED: bool = True
-    UPLOAD_MAX_SIZE: int = 10485760  # 10MB in bytes
+    UPLOAD_MAX_SIZE: int = 10485760  # 10MB in bytes (per file)
+    UPLOAD_MAX_FILES_PER_BATCH: int = 200  # maximum files per batch upload (support 100+)
+    UPLOAD_MAX_TOTAL_SIZE_PER_BATCH: int = 524288000  # 500MB total per batch (support ~100 x 5MB files)
     UPLOAD_CHUNK_SIZE: int = 1048576  # 1MB chunks
     UPLOAD_ALLOWED_TYPES: List[str] = [
         "text/markdown",

@@ -1,9 +1,13 @@
 """
-ClawMind v2 - Semantic Search Service with User Feedback for Self-Improvement
-Supports popularity-based re-ranking and user feedback learning
+ClawMind v2 - Hybrid Search Service with Multi-Factor Ranking
+Architecture:
+- Vector search (semantic similarity)
+- Graph search (entity-based traversal)
+- Multi-factor ranking: 0.6*similarity + 0.3*popularity + 0.1*rerank_score
+- User feedback learning for self-improvement
 """
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from app.services.neo4j_service import Neo4jService
 from app.services.ollama_embedding import OllamaEmbeddingService
 from app.core.config import settings
@@ -13,10 +17,12 @@ logger = logging.getLogger(__name__)
 
 class SearchService:
     """
-    Semantic search with self-improvement via user feedback
-    - Similarity search with vector embedding
-    - Re-rank with popularity score (user feedback aggregated)
-    - Feedback API to update popularity when user finds it useful/useless
+    Hybrid search with self-improvement via user feedback
+    - **Vector search**: Semantic similarity with vector embedding
+    - **Graph search**: Entity-based traversal (find memories mentioning specific entities)
+    - **Multi-factor ranking**: Final score = 0.6*similarity + 0.3*popularity + 0.1*rerank_score
+    - **Feedback learning**: Update popularity based on user feedback
+    - **Neural Rerank**: Optional learned reranking (placeholder for future expansion)
     """
     
     def __init__(self, neo4j_service: Neo4jService, embedding_service: OllamaEmbeddingService):
@@ -24,11 +30,46 @@ class SearchService:
         self.embedding = embedding_service
         self._initialized = False
         
+        # Ranking weights (as per architecture design)
+        self.weights = {
+            "similarity": 0.6,
+            "popularity": 0.3,
+            "rerank": 0.1
+        }
+        
     def initialize(self):
         """Initialize the search service"""
         self._initialized = True
-        logger.info("✅ SearchService initialized with popularity-based re-ranking")
+        logger.info("✅ SearchService initialized with hybrid search + multi-factor ranking")
+        logger.info(f"   Ranking weights: similarity={self.weights['similarity']}, popularity={self.weights['popularity']}, rerank={self.weights['rerank']}")
         
+    def _calculate_final_score(
+        self,
+        similarity: float,
+        popularity: int,
+        rerank_score: float = 0.0
+    ) -> float:
+        """
+        Calculate final score using multi-factor ranking formula:
+        final_score = (similarity × w_similarity) + (popularity × w_popularity / (1 + popularity)) + (rerank_score × w_rerank)
+        
+        Normalization: popularity is normalized by (1 + popularity) to prevent it from dominating
+        """
+        w_sim = self.weights["similarity"]
+        w_pop = self.weights["popularity"]
+        w_rerank = self.weights["rerank"]
+        
+        # Normalize popularity to [0, 1] range
+        norm_popularity = popularity / (1 + popularity)
+        
+        final_score = (
+            similarity * w_sim +
+            norm_popularity * w_pop +
+            rerank_score * w_rerank
+        )
+        
+        return final_score
+
     async def semantic_search(
         self,
         query: str,
@@ -36,8 +77,7 @@ class SearchService:
         limit: int = 10
     ) -> Dict[str, Any]:
         """
-        Semantic search with popularity re-ranking
-        Returns sorted results: similarity_score * (1 + popularity)
+        Pure semantic vector search with multi-factor ranking
         """
         # Generate query embedding
         query_embedding = await self.embedding.embed_text(query)
@@ -50,7 +90,6 @@ class SearchService:
             }
             
         # Neo4j vector similarity search
-        # After vector query returns nodes directly, no need to match again
         if user_id is not None:
             cypher = """
             CALL db.index.vector.queryNodes('memory_embedding', $limit, $embedding)
@@ -58,9 +97,8 @@ class SearchService:
             WHERE node.user_id = $user_id
             RETURN node.id AS id, node.type AS type, node.content AS content, 
                    node.created_at AS created_at, node.user_id AS user_id, 
-                   node.source AS source, node.popularity AS popularity, 
+                   node.source AS source, coalesce(node.popularity, 0) AS popularity, 
                    score
-            ORDER BY score * (1 + node.popularity) DESC
             """
             params = {
                 "embedding": query_embedding,
@@ -73,9 +111,8 @@ class SearchService:
             YIELD node, score
             RETURN node.id AS id, node.type AS type, node.content AS content, 
                    node.created_at AS created_at, node.user_id AS user_id, 
-                   node.source AS source, node.popularity AS popularity, 
+                   node.source AS source, coalesce(node.popularity, 0) AS popularity, 
                    score
-            ORDER BY score * (1 + node.popularity) DESC
             """
             params = {
                 "embedding": query_embedding,
@@ -86,15 +123,22 @@ class SearchService:
         
         results = []
         for record in results_data:
+            similarity = record["score"]
             popularity = record.get("popularity", 0)
             popularity = popularity if popularity is not None else 0
+            rerank_score = 0.0  # Default for now, can be updated later with neural rerank
+            
+            final_score = self._calculate_final_score(similarity, popularity, rerank_score)
+            
             results.append({
                 "id": record["id"],
                 "type": record["type"],
                 "content": record["content"],
-                "similarity": record["score"],
+                "similarity": similarity,
                 "popularity": popularity,
-                "final_score": record["score"] * (1 + popularity),
+                "rerank_score": rerank_score,
+                "final_score": final_score,
+                "search_mode": "semantic",
                 "metadata": {
                     "created_at": record.get("created_at"),
                     "user_id": record.get("user_id"),
@@ -102,11 +146,142 @@ class SearchService:
                 }
             })
             
+        # Sort by final score
+        results.sort(key=lambda x: x["final_score"], reverse=True)
+            
         return {
             "query": query,
+            "results": results[:limit],
+            "search_mode": "semantic",
+            "total": len(results),
+            "ranking_weights": self.weights
+        }
+
+    async def graph_search_by_entity(
+        self,
+        entity_name: str,
+        user_id: Optional[str] = None,
+        limit: int = 10
+    ) -> Dict[str, Any]:
+        """
+        Graph-based search: find all memories that mention a specific entity
+        This is the "graph enhancement" for hybrid search
+        """
+        # Find all memories connected to this entity via MENTIONS relationship
+        if user_id is not None:
+            cypher = """
+            MATCH (e:Entity {name: $entity_name})<-[:MENTIONS]-(m:Memory)
+            WHERE m.user_id = $user_id
+            RETURN m.id AS id, m.type AS type, m.content AS content, 
+                   m.created_at AS created_at, m.user_id AS user_id, 
+                   m.source AS source, coalesce(m.popularity, 0) AS popularity
+            ORDER BY m.popularity DESC, m.created_at DESC
+            LIMIT $limit
+            """
+            params = {
+                "entity_name": entity_name,
+                "user_id": user_id,
+                "limit": limit
+            }
+        else:
+            cypher = """
+            MATCH (e:Entity {name: $entity_name})<-[:MENTIONS]-(m:Memory)
+            RETURN m.id AS id, m.type AS type, m.content AS content, 
+                   m.created_at AS created_at, m.user_id AS user_id, 
+                   m.source AS source, coalesce(m.popularity, 0) AS popularity
+            ORDER BY m.popularity DESC, m.created_at DESC
+            LIMIT $limit
+            """
+            params = {
+                "entity_name": entity_name,
+                "limit": limit
+            }
+            
+        results_data = self.neo4j.run_query(cypher, params)
+        
+        results = []
+        for record in results_data:
+            # For graph search, similarity is based on direct connection
+            similarity = 0.5  # Base similarity for graph matches
+            popularity = record.get("popularity", 0)
+            popularity = popularity if popularity is not None else 0
+            rerank_score = 0.0
+            
+            final_score = self._calculate_final_score(similarity, popularity, rerank_score)
+            
+            results.append({
+                "id": record["id"],
+                "type": record["type"],
+                "content": record["content"],
+                "similarity": similarity,
+                "popularity": popularity,
+                "rerank_score": rerank_score,
+                "final_score": final_score,
+                "search_mode": "graph",
+                "matched_entity": entity_name,
+                "metadata": {
+                    "created_at": record.get("created_at"),
+                    "user_id": record.get("user_id"),
+                    "source": record.get("source")
+                }
+            })
+            
+        # Sort by final score
+        results.sort(key=lambda x: x["final_score"], reverse=True)
+            
+        return {
+            "entity": entity_name,
             "results": results,
-            "took_ms": 0,  # TODO: add timing
+            "search_mode": "graph",
             "total": len(results)
+        }
+
+    async def hybrid_search(
+        self,
+        query: str,
+        extracted_entities: Optional[List[str]] = None,
+        user_id: Optional[str] = None,
+        limit: int = 10
+    ) -> Dict[str, Any]:
+        """
+        Hybrid search: combine vector search + graph search
+        - Vector search finds semantically similar memories
+        - Graph search finds memories connected via entities
+        - All results are merged and ranked with multi-factor ranking
+        """
+        all_results = []
+        
+        # 1. Semantic vector search
+        semantic_result = await self.semantic_search(query, user_id, limit * 2)
+        if "results" in semantic_result and semantic_result["results"]:
+            all_results.extend(semantic_result["results"])
+        
+        # 2. Graph search by entities (if we have extracted entities)
+        if extracted_entities and len(extracted_entities) > 0:
+            for entity in extracted_entities[:3]:  # Only top 3 entities to avoid explosion
+                graph_result = await self.graph_search_by_entity(entity, user_id, limit)
+                if "results" in graph_result and graph_result["results"]:
+                    all_results.extend(graph_result["results"])
+        
+        # 3. Deduplicate (by id) and re-sort by final score
+        seen_ids = set()
+        unique_results = []
+        for result in all_results:
+            if result["id"] not in seen_ids:
+                seen_ids.add(result["id"])
+                unique_results.append(result)
+        
+        # Sort by final score and take top N
+        unique_results.sort(key=lambda x: x["final_score"], reverse=True)
+        final_results = unique_results[:limit]
+        
+        return {
+            "query": query,
+            "extracted_entities": extracted_entities or [],
+            "results": final_results,
+            "search_mode": "hybrid",
+            "total": len(final_results),
+            "ranking_weights": self.weights
         }
         
     async def update_feedback(

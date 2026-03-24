@@ -103,6 +103,9 @@ async def lifespan(app: FastAPI):
 
 # ============= Create FastAPI App =============
 
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
 def create_app() -> FastAPI:
     """Application factory"""
     
@@ -146,6 +149,12 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     
+    # Mount static files for web UI
+    import os
+    static_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'static')
+    if os.path.exists(static_dir):
+        app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    
     # Exception handlers
     @app.exception_handler(ClawMindException)
     async def handle_clawmind_exception(request: Request, exc: ClawMindException):
@@ -178,9 +187,16 @@ def create_app() -> FastAPI:
         response.headers["X-Process-Time"] = str(process_time)
         return response
     
-    # Include routers
-    app.include_router(ingest.router)
-    app.include_router(query.router)
+    # Include routers - order matters! More specific routes first
+    # video-ingest needs to come before generic ingest/{id} to avoid matching error
+    from app.api.ingest import router as ingest_router
+    from app.api.query import router as query_router
+    from app.api.extract import router as extract_router
+    from app.api.video import router as video_router
+    app.include_router(video_router, prefix=settings.API_PREFIX, tags=["video-ingest"])
+    app.include_router(extract_router, prefix=settings.API_PREFIX, tags=["extraction"])
+    app.include_router(query_router, prefix=settings.API_PREFIX, tags=["query"])
+    app.include_router(ingest_router, prefix=settings.API_PREFIX, tags=["ingest"])
     
     return app
 
@@ -238,11 +254,16 @@ async def health_check():
 
 @app.get("/", tags=["root"])
 async def root():
-    """Root endpoint with basic info"""
-    return {
-        "name": settings.APP_NAME,
-        "version": settings.APP_VERSION,
-        "description": "Knowledge graph service for AI agents",
-        "docs": "/docs",
-        "health": "/health"
-    }
+    """Root endpoint - serve web UI"""
+    import os
+    index_path = os.path.join(os.path.dirname(__file__), '..', '..', 'static', 'index.html')
+    if os.path.exists(index_path):
+        return FileResponse(index_path)
+    else:
+        return {
+            "name": settings.APP_NAME,
+            "version": settings.APP_VERSION,
+            "description": "Knowledge graph service for AI agents",
+            "docs": "/docs",
+            "health": "/health"
+        }

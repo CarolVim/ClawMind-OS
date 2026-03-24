@@ -31,7 +31,7 @@ SMALL_MODEL_PROMPT = """你是一个结构化实体抽取工具。
 关系类型：USES, CREATED_BY, PART_OF, RELATED_TO, MENTIONS, LOCATED_IN
 
 要求：
-1. 仅输出 JSON，不允许额外文字。
+1. 输出 JSON 格式结果，不允许额外文字。
 2. JSON 格式：
 {
   "entities": [
@@ -57,6 +57,14 @@ SMALL_MODEL_PROMPT = """你是一个结构化实体抽取工具。
 4. 避免多余换行或符号，保证 JSON 可解析。
 5. entity 必须包含 name 和 type 两个字段。
 
+# 🛑 强制终止规则（必须严格遵守）
+
+任务完成后：
+- 禁止输出任何总结文本
+- 必须立即调用 `finish_task` 工具，参数 `result` 填写你的 JSON 结果
+- 调用工具后立即停止，禁止继续生成
+- 禁止自我对话，禁止重复输出"完成"
+
 文本：
 {text}
 """
@@ -80,7 +88,7 @@ BIG_MODEL_PROMPT = """请分析以下文本，提取关键实体和关系。
 - 关系格式: "Source TARGET_TYPE Target"，例如 "ClawMind USES Neo4j"
 - 关系类型：USES, CREATED_BY, PART_OF, RELATED_TO, MENTIONS, LOCATED_IN
 
-最后必须输出 JSON 格式：
+输出 JSON 格式：
 {
   "entities": [
     {"name": "...", "type": "..."},
@@ -91,6 +99,14 @@ BIG_MODEL_PROMPT = """请分析以下文本，提取关键实体和关系。
     ...
   ]
 }
+
+# 🛑 强制终止规则（必须严格遵守）
+
+任务完成后：
+- 禁止输出任何总结文本
+- 必须立即调用 `finish_task` 工具，参数 `result` 填写你的 JSON 结果
+- 调用工具后立即停止，禁止继续生成
+- 禁止自我对话，禁止重复输出"完成"
 
 文本：
 {text}
@@ -202,9 +218,10 @@ class TwoStageEntityExtractor:
     
     def extract(self, text: str, max_retries: int = 3) -> Tuple[List[Dict], List[str]]:
         """
-        Main extraction entry point
+        Main extraction entry point (two-stage with fallback)
         1. Try small model multiple times
         2. If all retries fail, fallback to big model
+        Used by router when mode is "small_with_fallback"
         """
         # Stage 1: Small model extraction
         prompt = SMALL_MODEL_PROMPT.format(text=text)
@@ -222,15 +239,42 @@ class TwoStageEntityExtractor:
         logger.info("🔄 Small model failed all retries, falling back to big model")
         
         # Stage 2: Big model fallback
+        return self.extract_big_only(text)
+    
+    def extract_big_only(self, text: str) -> Tuple[List[Dict], List[str]]:
+        """
+        Direct extraction with big model (no small model attempt)
+        Used by router when mode is "big" for complex/knowledge-heavy tasks
+        """
         prompt = BIG_MODEL_PROMPT.format(text=text)
         try:
             output = self._call_llm(prompt, BIG_MODEL_CONFIG)
             entities, relations = self._parse_json_robust(output)
             if entities or relations:
-                logger.info(f"✅ Big model fallback succeeded: {len(entities)} entities, {len(relations)} relations")
+                logger.info(f"✅ Big model direct extraction succeeded: {len(entities)} entities, {len(relations)} relations")
             else:
-                logger.warning("⚠️ Big model also got empty result")
+                logger.warning("⚠️ Big model got empty result")
             return entities, relations
         except Exception as e:
-            logger.error(f"❌ Big model fallback also failed: {e}")
+            logger.error(f"❌ Big model extraction failed: {e}")
             return [], []
+    
+    def extract_small_only(self, text: str, max_retries: int = 2) -> Tuple[List[Dict], List[str]]:
+        """
+        Direct extraction with small model only (no fallback)
+        Used by router when mode is "small" for simple queries
+        """
+        prompt = SMALL_MODEL_PROMPT.format(text=text)
+        for i in range(max_retries):
+            try:
+                output = self._call_llm(prompt, SMALL_MODEL_CONFIG)
+                entities, relations = self._parse_json_robust(output)
+                if entities or relations:
+                    logger.info(f"✅ Small model direct extraction succeeded on retry {i+1}/{max_retries}")
+                    return entities, relations
+                logger.warning(f"⚠️ Small model retry {i+1}/{max_retries} got empty result")
+            except Exception as e:
+                logger.warning(f"⚠️ Small model retry {i+1}/{max_retries} failed: {e}")
+        
+        logger.warning("⚠️ Small model failed all retries, returning empty")
+        return [], []

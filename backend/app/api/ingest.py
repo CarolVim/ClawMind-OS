@@ -2,19 +2,22 @@
 ClawMind v2 - Ingest API Routes
 POST /v1/ingest - Main entry for content ingestion
 """
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, UploadFile, File, Form
 from fastapi.responses import JSONResponse
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import logging
 from datetime import datetime
+import json
+from io import BytesIO
 
 from app.models.schemas import (
     IngestRequest, IngestResponse, IngestBatchRequest,
-    ProcessingStatus
+    ProcessingStatus, IngestSource, ContentType
 )
 from app.services.ingest_service import IngestService
 from app.services.neo4j_service import Neo4jService
 from app.core.exceptions import exception_to_http_response, ValidationException
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +54,7 @@ async def get_ingest_service(
     else:
         # OpenAI mode - check key starts with sk-
         use_llm = bool(os.getenv('OPENAI_API_KEY') and os.getenv('OPENAI_API_KEY').startswith('sk-'))
-    service = IngestService(neo4j_service=neo4j_service, use_llm=use_llm)
+    service = IngestService(neo4j_service, use_llm)
     await service.initialize()
     return service
 
@@ -202,3 +205,391 @@ async def health_check(
             "error": str(e),
             "timestamp": datetime.utcnow().isoformat()
         }
+
+
+@router.post(
+    "/upload",
+    response_model=IngestResponse,
+    status_code=202,
+    summary="Upload document file and ingest",
+    description="""
+    Upload a document file (PDF, TXT, MD) and automatically ingest its content.
+    
+    Supported formats:
+    - PDF (.pdf) - extract text content
+    - Plain text (.txt) - read directly
+    - Markdown (.md) - read as markdown
+    
+    Max file size: 10MB (configured in settings)
+    """
+)
+async def upload_document(
+    file: UploadFile = File(...),
+    source: Optional[IngestSource] = Form(IngestSource.IMPORT),
+    content_type: Optional[ContentType] = Form(None),
+    session_id: Optional[str] = Form(None),
+    user_id: Optional[str] = Form(None),
+    metadata_json: Optional[str] = Form(None),
+    ingest_service: IngestService = Depends(get_ingest_service)
+):
+    """
+    Upload document and ingest extracted content.
+    
+    Args:
+        file: Uploaded file
+        source: Content source (default: import)
+        content_type: Content format (auto-detected if not provided)
+        session_id: Optional session identifier
+        user_id: Optional user identifier
+        metadata_json: Optional metadata in JSON format
+    
+    Returns:
+        IngestResponse same as regular ingest endpoint
+    """
+    try:
+        # 1. Validate file size
+        if file.size and file.size > settings.UPLOAD_MAX_SIZE:
+            max_mb = settings.UPLOAD_MAX_SIZE / (1024 * 1024)
+            raise ValidationException(
+                f"File too large. Maximum size is {max_mb:.1f}MB, got {file.size / (1024 * 1024):.1f}MB"
+            )
+        
+        # 2. Validate file type is allowed
+        filename = file.filename.lower() if file.filename else ""
+        ext = filename.split(".")[-1] if "." in filename else ""
+        
+        allowed_exts = ["pdf", "txt", "md", "markdown"]
+        if ext not in allowed_exts:
+            raise ValidationException(
+                f"File type not supported. Allowed: {', '.join(allowed_exts)}, got: {ext}"
+            )
+        
+        # 3. Read file content and extract text
+        try:
+            content_bytes = await file.read()
+            
+            if ext == "pdf":
+                # Extract text from PDF using PyPDF
+                try:
+                    from PyPDF2 import PdfReader
+                except ImportError:
+                    raise HTTPException(
+                        status_code=501,
+                        detail="PDF extraction is not available. Install PyPDF2: pip install PyPDF2"
+                    )
+                
+                pdf_file = BytesIO(content_bytes)
+                reader = PdfReader(pdf_file)
+                extracted_text = ""
+                for page in reader.pages:
+                    page_text = page.extract_text()
+                    if page_text:
+                        extracted_text += page_text + "\n\n"
+                content = extracted_text.strip()
+                logger.info(f"Extracted {len(content)} characters from PDF: {filename}")
+            
+            elif ext == "md" or ext == "markdown":
+                # Markdown file - try multiple encodings
+                try:
+                    content = content_bytes.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    # Fallback to latin-1 if UTF-8 fails (works for any byte sequence)
+                    content = content_bytes.decode("latin-1").strip()
+                logger.info(f"Read markdown file {filename}: {len(content)} characters")
+            
+            else:  # txt
+                # Plain text file - encoding fallback
+                try:
+                    content = content_bytes.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    content = content_bytes.decode("latin-1").strip()
+                logger.info(f"Read text file {filename}: {len(content)} characters")
+                
+        except Exception as e:
+            raise ValidationException(f"Failed to read file: {str(e)}")
+        
+        # Check if we got any content
+        if not content or len(content.strip()) == 0:
+            raise ValidationException("No extractable text found in the file")
+        
+        # 5. Auto-detect content type if not provided
+        if content_type is None:
+            if ext == "md" or ext == "markdown":
+                content_type = ContentType.MARKDOWN
+            elif ext == "pdf":
+                content_type = ContentType.TEXT
+            else:
+                content_type = ContentType.TEXT
+        
+        # 6. Parse metadata if provided
+        metadata = None
+        if metadata_json:
+            try:
+                metadata = json.loads(metadata_json)
+            except json.JSONDecodeError as e:
+                raise ValidationException(f"Invalid JSON in metadata: {str(e)}")
+        
+        # Add filename to metadata
+        if metadata is None:
+            metadata = {}
+        metadata["original_filename"] = file.filename
+        metadata["file_size"] = file.size
+        metadata["file_extension"] = ext
+        
+        # 7. Create IngestRequest and process
+        ingest_request = IngestRequest(
+            content=content,
+            source=source,
+            content_type=content_type,
+            timestamp=datetime.utcnow(),
+            metadata=metadata,
+            session_id=session_id,
+            user_id=user_id
+        )
+        
+        # 8. Process the ingest
+        result = await ingest_service.ingest(ingest_request)
+        
+        # Add extracted text info to result message
+        if result.status == ProcessingStatus.COMPLETED:
+            result.message = f"{result.message} | Extracted {len(content)} characters from {file.filename}"
+        
+        return result
+        
+    except ValidationException:
+        raise
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Upload failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+
+
+@router.post(
+    "/upload/batch",
+    response_model=List[IngestResponse],
+    status_code=202,
+    summary="Upload multiple document files and ingest",
+    description="""
+    Upload multiple document files (PDF, TXT, MD) in one request and ingest them all.
+    
+    Each file is processed independently. If one fails, others continue.
+    
+    Designed to handle 100+ files in one batch without system crash.
+    Processing is sequential to avoid memory/connection overload.
+    """
+)
+async def upload_documents_batch(
+    files: list[UploadFile] = File(...),
+    source: Optional[IngestSource] = Form(IngestSource.IMPORT),
+    session_id: Optional[str] = Form(None),
+    user_id: Optional[str] = Form(None),
+    ingest_service: IngestService = Depends(get_ingest_service)
+):
+    """
+    Upload multiple documents in one batch.
+    
+    Args:
+        files: List of uploaded files (supports 100+ files)
+        source: Content source (applied to all files)
+        session_id: Session identifier (applied to all files)
+        user_id: User identifier (applied to all files)
+    
+    Returns:
+        List of IngestResponse, one per file
+    
+    Stability design for large batches (100+ files):
+    1. **Sequential processing** - one file at a time, avoids overwhelming Neo4j/LLM
+    2. **Per-file exception handling** - one file fails doesn't stop the whole batch
+    3. **Memory management** - explicit GC before batch, one file loaded into memory at a time
+    4. **Progress logging** - logs progress for large batches
+    5. **Single-file validation** - each file individually validated
+    6. **Configurable limits** - default supports 200 files / 500MB total
+    """
+    results = []
+    
+    # Get configuration limits
+    max_files = settings.UPLOAD_MAX_FILES_PER_BATCH
+    max_total_size = settings.UPLOAD_MAX_TOTAL_SIZE_PER_BATCH
+    
+    # Calculate total stats
+    total_size = sum(file.size for file in files if file.size)
+    
+    # Log warning but still process - we designed to handle it!
+    # Only reject if way over, but still process what we can
+    if len(files) > max_files:
+        logger.warning(
+            f"🐌 Large batch: {len(files)} files > {max_files} recommended max. "
+            f"Processing will continue sequentially but will take longer."
+        )
+    
+    if total_size > max_total_size:
+        logger.warning(
+            f"🐌 Large total size: {total_size / (1024 * 1024):.1f}MB > {max_total_size / (1024 * 1024):.0f}MB recommended max. "
+            f"Processing will continue but may take longer."
+        )
+    
+    # Force garbage collection before starting large batch to free up memory
+    import gc
+    gc.collect()
+    
+    logger.info(f"Starting batch upload: {len(files)} files, total size: {total_size / (1024 * 1024):.1f}MB")
+    
+    # 🔑 KEY STABILITY DESIGN: Sequential processing (one at a time)
+    # Even with 100+ files:
+    # - Only one file in memory at a time
+    # - Only one Neo4j transaction at a time
+    # - One failure doesn't break everything
+    # - System won't be overwhelmed by concurrent writes
+    for idx, file in enumerate(files):
+        # Log progress for monitoring
+        if len(files) > 10:
+            logger.info(f"Processing [{idx+1}/{len(files)}]: {file.filename}")
+        
+        try:
+            # Step 1: Validate file type
+            filename = file.filename.lower() if file.filename else ""
+            ext = filename.split(".")[-1] if "." in filename else ""
+            
+            allowed_exts = ["pdf", "txt", "md", "markdown"]
+            if ext not in allowed_exts:
+                results.append(IngestResponse(
+                    id=f"upload_fail_{datetime.utcnow().timestamp()}",
+                    status=ProcessingStatus.FAILED,
+                    message=f"Unsupported file type: {ext}. Allowed: {', '.join(allowed_exts)}",
+                    created_at=datetime.utcnow()
+                ))
+                continue
+            
+            # Step 2: Validate individual file size
+            if file.size and file.size > settings.UPLOAD_MAX_SIZE:
+                max_mb = settings.UPLOAD_MAX_SIZE / (1024 * 1024)
+                results.append(IngestResponse(
+                    id=f"upload_fail_{datetime.utcnow().timestamp()}",
+                    status=ProcessingStatus.FAILED,
+                    message=f"File too large: {file.filename} ({file.size / (1024 * 1024):.1f}MB > {max_mb:.1f}MB)",
+                    created_at=datetime.utcnow()
+                ))
+                continue
+            
+            # Step 3: Read and extract content
+            try:
+                content_bytes = await file.read()
+                extracted_text = ""
+                
+                if ext == "pdf":
+                    # Lazy import PyPDF2 - only load when needed
+                    try:
+                        from PyPDF2 import PdfReader
+                    except ImportError:
+                        results.append(IngestResponse(
+                            id=f"upload_fail_{datetime.utcnow().timestamp()}",
+                            status=ProcessingStatus.FAILED,
+                            message="PDF extraction not available: Install PyPDF2 with 'pip install PyPDF2'",
+                            created_at=datetime.utcnow()
+                        ))
+                        continue
+                    
+                    pdf_file = BytesIO(content_bytes)
+                    reader = PdfReader(pdf_file)
+                    for page in reader.pages:
+                        page_text = page.extract_text()
+                        if page_text:
+                            extracted_text += page_text + "\n\n"
+                    content = extracted_text.strip()
+                elif ext == "md" or ext == "markdown":
+                    # Try UTF-8 first, fallback to latin-1 for compatibility
+                    try:
+                        content = content_bytes.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        content = content_bytes.decode("latin-1").strip()
+                else:  # txt
+                    # Same encoding fallback for text files
+                    try:
+                        content = content_bytes.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        content = content_bytes.decode("latin-1").strip()
+                
+            except Exception as e:
+                results.append(IngestResponse(
+                    id=f"upload_fail_{datetime.utcnow().timestamp()}",
+                    status=ProcessingStatus.FAILED,
+                    message=f"Failed to read file {file.filename}: {str(e)}",
+                    created_at=datetime.utcnow()
+                ))
+                continue
+            
+            # Step 4: Check for empty content
+            if not content or len(content.strip()) == 0:
+                results.append(IngestResponse(
+                    id=f"upload_fail_{datetime.utcnow().timestamp()}",
+                    status=ProcessingStatus.FAILED,
+                    message=f"No extractable text found in {file.filename}",
+                    created_at=datetime.utcnow()
+                ))
+                continue
+            
+            # Step 5: Auto-detect content type
+            if ext == "md" or ext == "markdown":
+                content_type = ContentType.MARKDOWN
+            elif ext == "pdf":
+                content_type = ContentType.TEXT
+            else:
+                content_type = ContentType.TEXT
+            
+            # Step 6: Create metadata
+            metadata = {
+                "original_filename": file.filename,
+                "file_size": file.size,
+                "file_extension": ext,
+                "batch_upload": True
+            }
+            
+            # Step 7: Create IngestRequest and process
+            ingest_request = IngestRequest(
+                content=content,
+                source=source,
+                content_type=content_type,
+                timestamp=datetime.utcnow(),
+                metadata=metadata,
+                session_id=session_id,
+                user_id=user_id
+            )
+            
+            # Step 8: Process with isolated try-catch
+            try:
+                result = await ingest_service.ingest(ingest_request)
+                if result.status == ProcessingStatus.COMPLETED:
+                    result.message = f"{result.message} | Extracted {len(content)} characters from {file.filename}"
+                
+                results.append(result)
+                logger.info(f"✅ Completed: {file.filename} -> {result.status}")
+                
+            except Exception as e:
+                logger.error(f"❌ Ingest failed for {file.filename}: {e}", exc_info=True)
+                results.append(IngestResponse(
+                    id=f"ingest_fail_{datetime.utcnow().timestamp()}",
+                    status=ProcessingStatus.FAILED,
+                    message=f"Ingest failed after extraction: {str(e)}",
+                    created_at=datetime.utcnow()
+                ))
+            
+        except Exception as e:
+            logger.error(f"💥 Unexpected error processing {file.filename}: {e}", exc_info=True)
+            results.append(IngestResponse(
+                id=f"fail_{datetime.utcnow().timestamp()}",
+                status=ProcessingStatus.FAILED,
+                message=f"Unexpected error: {str(e)}",
+                created_at=datetime.utcnow()
+            ))
+        
+        # After processing each file, do minor GC to free memory
+        if len(files) > 10 and idx % 10 == 0:
+            gc.collect()
+    
+    # Final summary
+    success_count = sum(1 for r in results if r.status == ProcessingStatus.COMPLETED)
+    fail_count = len(results) - success_count
+    logger.info(f"✅ Batch upload completed: {len(results)} total, {success_count} succeeded, {fail_count} failed")
+    
+    return results
