@@ -47,33 +47,37 @@ async def lifespan(app: FastAPI):
     Handles startup and shutdown events.
     """
     # ===== STARTUP =====
-    logger.info("=" * 50)
-    logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
-    logger.info("=" * 50)
-    
-    try:
-        # Record startup time
-        app_state.startup_time = time.time()
-        
-        # Initialize Neo4j service
-        logger.info("Initializing Neo4j service...")
-        app_state.neo4j_service = Neo4jService()
-        await app_state.neo4j_service.initialize()
-        logger.info("✅ Neo4j service initialized")
-        
-        # Mark as initialized
-        app_state.initialized = True
-        
+    # Only run full initialization once - avoid duplicate reports on restart/reload
+    if not app_state.initialized:
         logger.info("=" * 50)
-        logger.info("🚀 Application startup complete!")
-        logger.info(f"📡 API: http://{settings.HOST}:{settings.PORT}")
-        logger.info(f"📚 Docs: http://{settings.HOST}:{settings.PORT}/docs")
+        logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
         logger.info("=" * 50)
         
-    except Exception as e:
-        logger.error(f"❌ Startup failed: {e}", exc_info=True)
-        # Don't raise - let the app start so health check can report failure
-        app_state.initialized = False
+        try:
+            # Record startup time
+            app_state.startup_time = time.time()
+            
+            # Initialize Neo4j service
+            logger.info("Initializing Neo4j service...")
+            app_state.neo4j_service = Neo4jService()
+            await app_state.neo4j_service.initialize()
+            logger.info("✅ Neo4j service initialized")
+            
+            # Mark as initialized - this prevents duplicate reports
+            app_state.initialized = True
+            
+            logger.info("=" * 50)
+            logger.info("🚀 Application startup complete!")
+            logger.info(f"📡 API: http://{settings.HOST}:{settings.PORT}")
+            logger.info(f"📚 Docs: http://{settings.HOST}:{settings.PORT}/docs")
+            logger.info("=" * 50)
+            
+        except Exception as e:
+            logger.error(f"❌ Startup failed: {e}", exc_info=True)
+            # Don't raise - let the app start so health check can report failure
+            app_state.initialized = False
+    else:
+        logger.debug("⏭️  Application already initialized, skipping duplicate startup流程")
     
     yield  # Application runs here
     
@@ -191,10 +195,16 @@ def create_app() -> FastAPI:
     # video-ingest needs to come before generic ingest/{id} to avoid matching error
     from app.api.ingest import router as ingest_router
     from app.api.query import router as query_router
+    from app.api.route import router as route_router
+    from app.api.feishu_monitor import router as feishu_monitor_router
     from app.api.extract import router as extract_router
     from app.api.video import router as video_router
+    from app.api.energy import router as energy_router
     app.include_router(video_router, prefix=settings.API_PREFIX, tags=["video-ingest"])
     app.include_router(extract_router, prefix=settings.API_PREFIX, tags=["extraction"])
+    app.include_router(route_router, prefix=settings.API_PREFIX, tags=["query-routing"])
+    app.include_router(feishu_monitor_router, prefix=settings.API_PREFIX, tags=["feishu-monitor"])
+    app.include_router(energy_router, prefix=settings.API_PREFIX, tags=["energy-model"])
     app.include_router(query_router, prefix=settings.API_PREFIX, tags=["query"])
     app.include_router(ingest_router, prefix=settings.API_PREFIX, tags=["ingest"])
     
@@ -220,12 +230,58 @@ async def health_check():
     
     # Check Neo4j
     try:
-        if app_state.neo4j_service and app_state.initialized:
-            result = app_state.neo4j_service.run_query("RETURN 1 as test")
-            components["neo4j"] = {
-                "status": "connected",
-                "database": settings.NEO4J_DATABASE
-            }
+        if app_state.neo4j_service and app_state.neo4j_service._initialized:
+            try:
+                result = app_state.neo4j_service.run_query("RETURN 1 as test")
+                # Check if we're using fallback local
+                if hasattr(app_state.neo4j_service, '_using_fallback') and app_state.neo4j_service._using_fallback:
+                    database = "clawmind (fallback local)"
+                else:
+                    database = settings.NEO4J_DATABASE
+                    
+                components["neo4j"] = {
+                    "status": "connected",
+                    "database": database
+                }
+            except Exception as e:
+                # If connection is dead (Neo4j Aura idle disconnect), try to reconnect
+                if "Failed to read from defunct connection" in str(e) or "ServiceUnavailable" in str(e):
+                    logger.warning("Neo4j connection dead, attempting reconnect...")
+                    try:
+                        # Close old connection
+                        if app_state.neo4j_service._driver:
+                            app_state.neo4j_service._driver.close()
+                            app_state.neo4j_service._driver = None
+                        app_state.neo4j_service._initialized = False
+                        
+                        # Reconnect (will auto fallback to local if needed)
+                        import asyncio
+                        asyncio.run(app_state.neo4j_service.initialize())
+                        
+                        # Test again
+                        result = app_state.neo4j_service.run_query("RETURN 1 as test")
+                        # Check if we're using fallback local
+                        if hasattr(app_state.neo4j_service, '_using_fallback') and app_state.neo4j_service._using_fallback:
+                            database = "clawmind (fallback local)"
+                        else:
+                            database = settings.NEO4J_DATABASE
+                            
+                        components["neo4j"] = {
+                            "status": "connected",
+                            "database": database,
+                            "reconnected": True
+                        }
+                        logger.debug("✅ Neo4j reconnect successful on health check")
+                    except Exception as reconnect_error:
+                        components["neo4j"] = {
+                            "status": "error",
+                            "error": f"Reconnect failed: {str(reconnect_error)}"
+                        }
+                else:
+                    components["neo4j"] = {
+                        "status": "error",
+                        "error": str(e)
+                    }
         else:
             components["neo4j"] = {
                 "status": "disconnected",

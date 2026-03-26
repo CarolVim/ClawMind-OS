@@ -281,3 +281,284 @@ async def get_stats(
     except Exception as e:
         logger.error(f"Failed to get stats: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to get stats: {e}")
+
+
+# Graph visualization response models
+from pydantic import BaseModel
+from typing import List, Dict, Any, Optional
+
+class GraphNode(BaseModel):
+    id: str
+    label: str
+    title: Optional[str] = None
+    group: Optional[str] = None
+    size: Optional[int] = None
+    color: Optional[str] = None
+
+class GraphEdge(BaseModel):
+    id: Optional[str] = None
+    from_: str
+    to: str
+    label: Optional[str] = None
+    arrows: Optional[str] = None
+
+class GraphData(BaseModel):
+    nodes: List[GraphNode]
+    edges: List[GraphEdge]
+
+class GraphSubgraphResponse(BaseModel):
+    query: str
+    graph: GraphData
+    took_ms: int
+
+# Color mapping for different entity types
+_ENTITY_TYPE_COLORS = {
+    "Project": "#ff6b6b",
+    "Feature": "#4ecdc4",
+    "Person": "#45b7d1",
+    "Organization": "#96ceb4",
+    "Concept": "#feca57",
+    "Technology": "#ff9ff3",
+    "File": "#dfe6e9",
+    "Document": "#a55eea",
+    "Memory": "#fd79a8",
+    "Default": "#808e9b"
+}
+
+def _get_color_for_type(entity_type: str) -> str:
+    """Get color for entity type"""
+    return _ENTITY_TYPE_COLORS.get(entity_type, _ENTITY_TYPE_COLORS["Default"])
+
+@router.get(
+    "/graph/subgraph",
+    response_model=GraphSubgraphResponse,
+    summary="Get subgraph for visualization",
+    description="Get related entities and relationships as nodes/edges for graph visualization"
+)
+async def get_subgraph(
+    q: str = Query(..., description="Query keyword to find related entities"),
+    depth: int = Query(2, description="Traversal depth from seed nodes", ge=1, le=5),
+    limit: int = Query(100, description="Max number of nodes to return", ge=10, le=500),
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    neo4j_service: Neo4jService = Depends(_get_neo4j_service),
+):
+    """
+    Get a subgraph for visualization:
+    - Find seed entities matching keyword
+    - Traverse relationships out to specified depth
+    - Return all nodes and edges in format ready for visualization libraries
+    """
+    start_time = datetime.utcnow()
+    
+    try:
+        # Strategy: get all entities, find those matching query, then expand
+        # This approach is simpler and avoids the path unnesting issues
+        
+        # Step 1: Find all matching entities
+        match_conditions = [
+            "(n:Entity AND (toLower(n.name) CONTAINS toLower($q) OR toLower(n.description) CONTAINS toLower($q)))"
+        ]
+        params = {"q": q, "limit": limit}
+        if user_id:
+            match_conditions.append("n.user_id = $user_id")
+            params["user_id"] = user_id
+        
+        where_clause = "WHERE " + " OR ".join(match_conditions)
+        
+        # Get seed nodes
+        seed_query = f"""
+        MATCH (n)
+        {where_clause}
+        RETURN
+            elementId(n) AS node_id,
+            CASE WHEN n.name IS NOT NULL THEN n.name ELSE left(n.content, 50) END AS name,
+            n.description AS description,
+            labels(n) AS labels
+        LIMIT $limit
+        """
+        
+        seeds = neo4j_service.run_query(seed_query, params)
+        
+        # Collect seed node ids
+        seed_ids = [str(s["node_id"]) for s in seeds]
+        
+        if not seed_ids:
+            # If no entities match, try memories
+            match_conditions = [
+                "(m:Memory AND toLower(m.content) CONTAINS toLower($q))"
+            ]
+            where_clause = "WHERE " + " AND ".join(match_conditions)
+            if user_id:
+                where_clause += " AND m.user_id = $user_id"
+            
+            seed_query = f"""
+            MATCH (m)
+            {where_clause}
+            RETURN
+                elementId(m) AS node_id,
+                left(m.content, 50) AS name,
+                m.content AS description,
+                labels(m) AS labels
+            LIMIT $limit
+            """
+            seeds = neo4j_service.run_query(seed_query, params)
+            seed_ids = [str(s["node_id"]) for s in seeds]
+        
+        if not seeds:
+            # No results found
+            end_time = datetime.utcnow()
+            took_ms = int((end_time - start_time).total_seconds() * 1000)
+            return GraphSubgraphResponse(
+                query=q,
+                graph=GraphData(nodes=[], edges=[]),
+                took_ms=took_ms
+            )
+        
+        # Step 2: Get all nodes and relationships within depth from any seed
+        nodes = []
+        edges = []
+        node_ids = set()
+        edge_ids = set()
+        edge_id_counter = 0
+        
+        # First collect all unique nodes from the path
+        all_nodes_query = f"""
+        MATCH path = (n)-[*..{depth}]-(m)
+        WHERE elementId(n) IN $seed_ids
+        UNWIND nodes(path) AS node
+        RETURN DISTINCT
+            elementId(node) AS id,
+            CASE WHEN node.name IS NOT NULL THEN node.name ELSE left(node.content, 50) END AS name,
+            labels(node) AS labels
+        """
+        all_nodes = neo4j_service.run_query(all_nodes_query, {"seed_ids": seed_ids})
+        
+        for node in all_nodes:
+            node_id = str(node["id"])
+            if node_id not in node_ids:
+                node_ids.add(node_id)
+                labels = node.get("labels", ["Node"])
+                primary_label = labels[0] if labels else "Node"
+                name = node.get("name", node_id)
+                
+                nodes.append(GraphNode(
+                    id=node_id,
+                    label=str(name)[:20],
+                    title=str(name),
+                    group=primary_label,
+                    color=_get_color_for_type(primary_label),
+                    size=15 if "Memory" in labels else 8
+                ))
+        
+        # Now collect all unique relationships
+        all_rels_query = f"""
+        MATCH path = (n)-[r*..{depth}]-(m)
+        WHERE elementId(n) IN $seed_ids
+        UNWIND r AS rel
+        RETURN DISTINCT
+            elementId(startNode(rel)) AS start_id,
+            elementId(endNode(rel)) AS end_id,
+            type(rel) AS rel_type
+        """
+        all_rels = neo4j_service.run_query(all_rels_query, {"seed_ids": seed_ids})
+        
+        for rel in all_rels:
+            start_id = str(rel["start_id"])
+            end_id = str(rel["end_id"])
+            rel_type = rel.get("rel_type", "RELATED_TO")
+            
+            # Avoid duplicates
+            edge_key = (start_id, end_id, rel_type)
+            if edge_key not in edge_ids and start_id in node_ids and end_id in node_ids:
+                edge_ids.add(edge_key)
+                edges.append(GraphEdge(
+                    id=f"e_{edge_id_counter}",
+                    from_=start_id,
+                    to=end_id,
+                    label=rel_type,
+                    arrows="to"
+                ))
+                edge_id_counter += 1
+        
+        # Calculate timing
+        end_time = datetime.utcnow()
+        took_ms = int((end_time - start_time).total_seconds() * 1000)
+        
+        return GraphSubgraphResponse(
+            query=q,
+            graph=GraphData(nodes=nodes, edges=edges),
+            took_ms=took_ms
+        )
+        
+    except Exception as e:
+        logger.error(f"Failed to get subgraph: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to get subgraph: {e}")
+
+
+# Recent memories response model
+class RecentMemory(BaseModel):
+    id: str
+    content: str
+    created_at: str
+    source: Optional[str]
+
+class RecentMemoriesResponse(BaseModel):
+    memories: List[RecentMemory]
+    total: int
+
+@router.get(
+    "/recent",
+    response_model=RecentMemoriesResponse,
+    summary="Get recent memories",
+    description="Get most recently added memories for dashboard display"
+)
+async def get_recent_memories(
+    limit: int = Query(10, description="Number of recent memories to return", ge=1, le=50),
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    neo4j_service: Neo4jService = Depends(_get_neo4j_service),
+):
+    """Get recent memories for dashboard display"""
+    try:
+        conditions = []
+        params = {"limit": limit}
+        
+        if user_id:
+            conditions.append("m.user_id = $user_id")
+            params["user_id"] = user_id
+        
+        where_clause = ""
+        if conditions:
+            where_clause = "WHERE " + " AND ".join(conditions)
+        
+        query = f"""
+        MATCH (m:Memory)
+        {where_clause}
+        RETURN m.id AS id, LEFT(m.content, 200) AS content, m.created_at AS created_at, m.source AS source
+        ORDER BY m.created_at DESC
+        LIMIT $limit
+        """
+        
+        results = neo4j_service.run_query(query, params)
+        
+        memories = []
+        for record in results:
+            memories.append(RecentMemory(
+                id=record["id"],
+                content=record["content"],
+                created_at=str(record["created_at"]),
+                source=record.get("source")
+            ))
+        
+        # Get total count
+        count_query = "MATCH (m:Memory) " + where_clause + " RETURN count(m) as total"
+        count_result = neo4j_service.run_query(count_query, params)
+        total = count_result[0]["total"] if count_result else len(memories)
+        
+        return RecentMemoriesResponse(
+            memories=memories,
+            total=total
+        )
+        
+    except Exception as e:
+        logger.error(f"Failed to get recent memories: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to get recent memories: {e}")

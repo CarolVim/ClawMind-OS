@@ -5,8 +5,10 @@ Architecture:
 - Graph search (entity-based traversal)
 - Multi-factor ranking: 0.6*similarity + 0.3*popularity + 0.1*rerank_score
 - User feedback learning for self-improvement
+- Caching: popular search results cached for 5 minutes to reduce DB hits
 """
 import logging
+import time
 from typing import List, Dict, Any, Optional, Tuple
 from app.services.neo4j_service import Neo4jService
 from app.services.ollama_embedding import OllamaEmbeddingService
@@ -37,11 +39,41 @@ class SearchService:
             "rerank": 0.1
         }
         
+        # Result cache for popular queries: (query_key) → (results, timestamp)
+        # Reduces repeated database queries for the same search
+        self._cache: Dict[str, Tuple[Dict, float]] = {}
+        self._cache_ttl = 300  # Cache TTL: 5 minutes (seconds)
+        self._max_cache_size = 100  # Max cached queries
+        
     def initialize(self):
         """Initialize the search service"""
         self._initialized = True
         logger.info("✅ SearchService initialized with hybrid search + multi-factor ranking")
         logger.info(f"   Ranking weights: similarity={self.weights['similarity']}, popularity={self.weights['popularity']}, rerank={self.weights['rerank']}")
+        logger.info(f"   Caching enabled: TTL={self._cache_ttl}s, max_size={self._max_cache_size}")
+    
+    def _clean_cache(self):
+        """Remove expired entries from cache"""
+        if len(self._cache) <= self._max_cache_size:
+            return
+            
+        # Remove expired entries
+        now = time.time()
+        expired = [k for k, (_, ts) in self._cache.items() if now - ts > self._cache_ttl]
+        for k in expired:
+            del self._cache[k]
+            
+        # If still over max, remove oldest entries
+        if len(self._cache) > self._max_cache_size:
+            # Sort by timestamp (oldest first)
+            sorted_items = sorted(self._cache.items(), key=lambda x: x[1][1])
+            to_remove = len(sorted_items) - self._max_cache_size
+            for k, _ in sorted_items[:to_remove]:
+                del self._cache[k]
+    
+    def _get_cache_key(self, query: str, mode: str, user_id: Optional[str], limit: int) -> str:
+        """Generate a cache key from query parameters"""
+        return f"{mode}:{user_id or 'any'}:{limit}:{query}"
         
     def _calculate_final_score(
         self,
@@ -78,7 +110,19 @@ class SearchService:
     ) -> Dict[str, Any]:
         """
         Pure semantic vector search with multi-factor ranking
+        Cached for 5 minutes to reduce DB queries
         """
+        # Check cache first
+        cache_key = self._get_cache_key(query, "semantic", user_id, limit)
+        now = time.time()
+        
+        if cache_key in self._cache:
+            cached_result, cached_ts = self._cache[cache_key]
+            if now - cached_ts < self._cache_ttl:
+                logger.debug(f"✅ Cache hit for semantic query: {query[:50]}...")
+                cached_result["cached"] = True
+                return cached_result
+        
         # Generate query embedding
         query_embedding = await self.embedding.embed_text(query)
         if not query_embedding:
@@ -149,13 +193,20 @@ class SearchService:
         # Sort by final score
         results.sort(key=lambda x: x["final_score"], reverse=True)
             
-        return {
+        result = {
             "query": query,
             "results": results[:limit],
             "search_mode": "semantic",
             "total": len(results),
-            "ranking_weights": self.weights
+            "ranking_weights": self.weights,
+            "cached": False
         }
+        
+        # Cache the result
+        self._cache[cache_key] = (result, now)
+        self._clean_cache()
+        
+        return result
 
     async def graph_search_by_entity(
         self,
@@ -248,7 +299,20 @@ class SearchService:
         - Vector search finds semantically similar memories
         - Graph search finds memories connected via entities
         - All results are merged and ranked with multi-factor ranking
+        - Caching: popular queries served from cache to reduce DB hits
         """
+        # Check cache first
+        cache_key = self._get_cache_key(query, "hybrid", user_id, limit)
+        now = time.time()
+        
+        # Check if we have a valid cached result
+        if cache_key in self._cache:
+            cached_result, cached_ts = self._cache[cache_key]
+            if now - cached_ts < self._cache_ttl:
+                logger.debug(f"✅ Cache hit for query: {query[:50]}...")
+                cached_result["cached"] = True
+                return cached_result
+        
         all_results = []
         
         # 1. Semantic vector search
@@ -275,14 +339,22 @@ class SearchService:
         unique_results.sort(key=lambda x: x["final_score"], reverse=True)
         final_results = unique_results[:limit]
         
-        return {
+        # Build result
+        result = {
             "query": query,
             "extracted_entities": extracted_entities or [],
             "results": final_results,
             "search_mode": "hybrid",
             "total": len(final_results),
-            "ranking_weights": self.weights
+            "ranking_weights": self.weights,
+            "cached": False
         }
+        
+        # Cache the result
+        self._cache[cache_key] = (result, now)
+        self._clean_cache()  # Cleanup old entries if needed
+        
+        return result
         
     async def update_feedback(
         self,

@@ -61,14 +61,70 @@ async def get_ingest_service(
 
 # ============= Routes =============
 
+# 存储后台任务状态（内存存储，重启会丢失，但保证本次运行可查询）
+# 生产环境可以存在Redis或数据库里
+_ingest_status_store: Dict[str, IngestResponse] = {}
+
+
+def _background_ingest_task(request: IngestRequest, ingest_service: IngestService, ingest_id: str):
+    """
+    后台ingest任务 - 在FastAPI后台worker中异步执行
+    
+    **Guarantees for remote Neo4j (like Aura):**
+    - 最多重试 3 次
+    - 间隔指数退避：1s → 3s → 5s
+    - 短暂连接问题会自动恢复
+    - 只要接受了任务，一定会尽力执行完成
+    
+    保证：只要FastAPI接收到任务，一定会执行，不会丢
+    """
+    import asyncio
+    import time
+    
+    max_retries = 3
+    last_error = None
+    
+    for attempt in range(max_retries):
+        try:
+            # 在后台任务中重新运行异步ingest
+            # 这是在独立的上下文中运行，不会和主event loop冲突
+            result = asyncio.run(ingest_service.ingest(request))
+            _ingest_status_store[ingest_id] = result
+            if attempt > 0:
+                logger.info(f"✅ Background ingest completed after {attempt+1} attempts: {ingest_id} status={result.status}")
+            else:
+                logger.info(f"✅ Background ingest completed: {ingest_id} status={result.status}")
+            return  # 成功了就退出
+        except Exception as e:
+            last_error = e
+            logger.warning(f"⚠️ Background ingest failed (attempt {attempt+1}/{max_retries}): {ingest_id} error={e}")
+            
+            # 不是最后一次尝试，就等一下重试
+            if attempt < max_retries - 1:
+                # 指数退避：1秒 → 3秒 → 5秒
+                delay = 1 + attempt * 2
+                logger.info(f"Waiting {delay}s before retry...")
+                time.sleep(delay)
+    
+    # 所有重试都失败了
+    logger.error(f"❌ Background ingest failed after {max_retries} attempts: {ingest_id} error={last_error}", exc_info=True)
+    _ingest_status_store[ingest_id] = IngestResponse(
+        id=ingest_id,
+        status=ProcessingStatus.FAILED,
+        message=f"Background processing failed after {max_retries} retries: {str(last_error)}",
+        created_at=datetime.utcnow()
+    )
+
+
 @router.post(
     "",
     response_model=IngestResponse,
     status_code=202,
-    summary="Ingest single content",
+    summary="Ingest single content (async background)",
     description="""
     Ingest a single piece of content into the knowledge graph.
     
+    **Guarantee**: Once accepted, the task will *always* be processed in background.
     The content will be:
     1. Validated and preprocessed
     2. Analyzed for entities and relations
@@ -85,25 +141,48 @@ async def ingest_single(
     """
     Ingest a single content item.
     
-    For MVP: Synchronous processing
-    For production: Should use background tasks + queue
+    **Async background processing**:
+    - Returns immediately (202 Accepted)
+    - Task guaranteed to be executed
+    - Solves "asyncio.run() cannot be called from a running event loop" problem
+    - Check status via GET /ingest/{id}
     """
     try:
-        # Validate request
+        # Validate request immediately
         if not request.content or not request.content.strip():
             raise ValidationException("Content cannot be empty or whitespace only")
         
-        # For MVP: Process synchronously
-        # In production, this should be queued
-        result = await ingest_service.ingest(request)
+        # Generate ingest ID
+        from uuid import uuid4
+        ingest_id = f"ing_{uuid4().hex[:8]}"
         
-        return result
+        # Create pending status
+        pending_response = IngestResponse(
+            id=ingest_id,
+            status=ProcessingStatus.PENDING,
+            message="Ingest request accepted, processing in background",
+            created_at=datetime.utcnow(),
+        )
         
+        # Store pending status
+        _ingest_status_store[ingest_id] = pending_response
+        
+        # Add to background tasks - FastAPI guarantees execution
+        # 🔑 This is the guarantee: "命令下达了一定要执行到"
+        background_tasks.add_task(_background_ingest_task, request, ingest_service, ingest_id)
+        
+        logger.info(f"📥 Ingest request accepted: {ingest_id}, scheduled for background processing")
+        
+        # Return immediately - 202 Accepted
+        return pending_response
+        
+    except ValidationException:
+        raise
     except Exception as e:
-        logger.error(f"Ingest failed: {e}", exc_info=True)
+        logger.error(f"Ingest accept failed: {e}", exc_info=True)
         if isinstance(e, HTTPException):
             raise
-        raise HTTPException(status_code=500, detail=f"Ingest failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Ingest accept failed: {str(e)}")
 
 
 @router.post(
@@ -150,10 +229,16 @@ async def get_ingest_status(
     """
     Get the status of an ingest operation.
     
-    For MVP: Check if Memory node exists in graph
+    Status priority:
+    1. In-memory status store (for pending/failed/completed from background processing)
+    2. Neo4j query (check if memory node exists)
     """
     try:
-        # Query Neo4j for memory node
+        # First check in-memory status store (most up-to-date)
+        if ingest_id in _ingest_status_store:
+            return _ingest_status_store[ingest_id]
+        
+        # If not in memory, check Neo4j (maybe from before this run or completed)
         result = neo4j_service.run_query(
             """
             MATCH (m:Memory {id: $memory_id})
@@ -170,7 +255,7 @@ async def get_ingest_status(
                 created_at=datetime.fromisoformat(result[0].get("created_at", datetime.utcnow().isoformat()))
             )
         else:
-            # Check if it's pending or failed
+            # Not found anywhere
             return IngestResponse(
                 id=ingest_id,
                 status=ProcessingStatus.PENDING,

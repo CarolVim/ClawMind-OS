@@ -154,9 +154,12 @@ class IngestService:
                 "word_count": processed["word_count"],
                 "char_count": processed["char_count"],
                 "source": processed["source"],
+                "source_type": "internal",
                 "user_id": processed["user_id"],
                 "session_id": processed["session_id"],
                 "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                "timestamp": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                "realtime": False,
             }
         })
         
@@ -241,9 +244,12 @@ class IngestService:
                 "word_count": processed["word_count"],
                 "char_count": processed["char_count"],
                 "source": processed["source"],
+                "source_type": "internal",
                 "user_id": user_id,
                 "session_id": processed["session_id"],
                 "created_at": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                "timestamp": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                "realtime": False,
             }
         })
         
